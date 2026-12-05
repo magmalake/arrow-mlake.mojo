@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Docs said `append` on a zero-copy imported list was safe; it overflows. `reserve` or `own_buffers()` first.
+
 ## [0.4.3] - 2026-12-02
 
 ### Changed

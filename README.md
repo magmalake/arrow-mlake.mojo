@@ -167,8 +167,10 @@ calls the producer's `release` once, when the last such node is destroyed.
   offsets that don't start at zero or aren't aligned (they are rebased; the
   values they index are still borrowed). `import_c` and `import_batch_c` only
   borrow the pair, so they copy everything.
-* **Read-only:** writing an element writes the producer's buffer. Pushing to,
-  resizing or copying a borrowed list moves it into memory of its own first.
+* **Read-only:** writing an element writes the producer's buffer. Reserving,
+  resizing, extending or copying a borrowed list moves it into memory of its
+  own first. `append` alone does not, and overflows: call `reserve` or
+  `node.own_buffers()` before pushing.
 * **Don't move a buffer out:** `node.values^` kept past `node` outlives the
   release. `node.own_buffers()` or `node.copy()` first.
 
