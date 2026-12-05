@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 ### Added
 
 - Dictionary and run-end encoded arrays (`AT_DICTIONARY`, `AT_RUN_END_ENCODED`), over the C Data Interface and IPC, both ways.
