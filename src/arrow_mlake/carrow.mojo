@@ -22,6 +22,11 @@ lot; children carry a release that only clears itself, because a consumer
 releases the root and the root owns everything. Both callbacks are `abi("C")`,
 so they can be called from C, Python or Rust.
 
+A dictionary array's one child goes out as the `dictionary` of both structs
+rather than among their children, in the same block and under the same
+release. A run-end encoded array's two children go out named `run_ends` and
+`values`, as the format requires, whatever they are called in the arena.
+
 Buffers are copied rather than borrowed, which is what makes the export
 outlive the `RecordBatch` it came from and makes `ExportedArray` safe to hand
 to a runtime that will release it whenever it likes.
@@ -45,18 +50,25 @@ from memory_region import BumpAllocator, HeapRegion
 from arrow_mlake.arrow import (
     AT_BINARY,
     AT_BOOL,
+    AT_DICTIONARY,
+    AT_INT16,
+    AT_INT32,
+    AT_INT64,
     AT_LARGE_BINARY,
     AT_LARGE_LIST,
     AT_LARGE_UTF8,
     AT_LIST,
     AT_MAP,
     AT_NULL,
+    AT_RUN_END_ENCODED,
     AT_STRUCT,
     AT_UTF8,
     ArrayArena,
     ArrayData,
+    run_end,
 )
 
+comptime ARROW_FLAG_DICTIONARY_ORDERED: Int64 = 1
 comptime ARROW_FLAG_NULLABLE: Int64 = 2
 
 
@@ -135,7 +147,7 @@ def n_buffers_for_type(i: Int) -> Int:
     producer that sends any other number, so the count is stated once rather
     than twice.
     """
-    if i == AT_NULL:
+    if i == AT_NULL or i == AT_RUN_END_ENCODED:
         return 0
     if i == AT_STRUCT:
         return 1
@@ -304,8 +316,11 @@ def _values_bytes(a: ArrayData) -> Int:
         or i == AT_LARGE_LIST
         or i == AT_MAP
         or i == AT_NULL
+        or i == AT_RUN_END_ENCODED
     ):
         return 0
+    if i == AT_DICTIONARY:
+        return a.type.index_width() * a.length
     return a.type.fixed_width() * a.length
 
 
@@ -327,6 +342,99 @@ def _collect(arena: ArrayArena, root: Int, mut order: List[Int]):
         ref kids = arena.nodes[node].children
         for k in range(len(kids)):
             stack.append(kids[len(kids) - 1 - k])
+
+
+def _check_encoded(arena: ArrayArena, order: List[Int]) raises:
+    """A dictionary or run-end encoded array is shaped as its type says.
+
+    Both keep what a plain array holds in buffers in children instead, so a
+    wrong child is a consumer reading the wrong memory; it is refused here.
+    """
+    for node in order:
+        ref a = arena.nodes[node]
+        if a.type.id == AT_DICTIONARY:
+            if len(a.children) != 1:
+                raise Error(
+                    "arrow_mlake.carrow: dictionary array ",
+                    a.name,
+                    " needs one child, its dictionary; it has ",
+                    len(a.children),
+                )
+            if a.type.index_width() == 0:
+                raise Error(
+                    "arrow_mlake.carrow: dictionary array ",
+                    a.name,
+                    "'s index type is not an integer",
+                )
+            if len(a.values) < a.type.index_width() * a.length:
+                raise Error(
+                    "arrow_mlake.carrow: dictionary array ",
+                    a.name,
+                    " has fewer indices than rows",
+                )
+        elif a.type.id == AT_RUN_END_ENCODED:
+            if len(a.children) != 2:
+                raise Error(
+                    "arrow_mlake.carrow: run-end encoded array ",
+                    a.name,
+                    " needs two children, run ends and values; it has ",
+                    len(a.children),
+                )
+            ref ends = arena.nodes[a.children[0]]
+            ref vals = arena.nodes[a.children[1]]
+            var id = ends.type.id
+            if id != AT_INT16 and id != AT_INT32 and id != AT_INT64:
+                raise Error(
+                    (
+                        "arrow_mlake.carrow: run ends are int16, int32 or"
+                        " int64, not "
+                    ),
+                    ends.type,
+                )
+            if ends.null_count != 0 or a.null_count != 0:
+                raise Error(
+                    "arrow_mlake.carrow: run-end encoded array ",
+                    a.name,
+                    " has nulls outside its values",
+                )
+            if ends.length != vals.length:
+                raise Error(
+                    "arrow_mlake.carrow: run-end encoded array ",
+                    a.name,
+                    " has ",
+                    ends.length,
+                    " run ends for ",
+                    vals.length,
+                    " values",
+                )
+            var covered = 0
+            if ends.length:
+                covered = run_end(ends, ends.length - 1)
+            if covered != a.length:
+                raise Error(
+                    "arrow_mlake.carrow: run-end encoded array ",
+                    a.name,
+                    " has ",
+                    a.length,
+                    " rows but its runs end at ",
+                    covered,
+                )
+
+
+def _c_names(
+    arena: ArrayArena, order: List[Int], index: Dict[Int, Int]
+) raises -> List[String]:
+    """Each node's field name as C sees it, in `order`: its own, except the
+    children of a run-end encoded array, which the format names."""
+    var names = List[String]()
+    for node in order:
+        names.append(arena.nodes[node].name.copy())
+    for node in order:
+        ref a = arena.nodes[node]
+        if a.type.id == AT_RUN_END_ENCODED and len(a.children) == 2:
+            names[index[a.children[0]]] = String("run_ends")
+            names[index[a.children[1]]] = String("values")
+    return names^
 
 
 struct ExportedArray(Movable):
@@ -379,13 +487,14 @@ def _export_schema(
     var index = Dict[Int, Int]()
     for i in range(n):
         index[order[i]] = i
+    var names = _c_names(arena, order, index)
     # Size the block.
     var size = n * 72  # nine 8-byte words per ArrowSchema
-    for node in order:
-        ref a = arena.nodes[node]
+    for i in range(n):
+        ref a = arena.nodes[order[i]]
         size += _align8(len(a.children) * 8)
         size += _align8(a.type.format().byte_length() + 1)
-        size += _align8(a.name.byte_length() + 1)
+        size += _align8(names[i].byte_length() + 1)
         var md = _metadata_bytes(a)
         if len(md):
             size += _align8(len(md))
@@ -393,12 +502,13 @@ def _export_schema(
     var structs = blk.take(n * 72)
     for i in range(n):
         ref a = arena.nodes[order[i]]
-        var kids = len(a.children)
+        var encoded = a.type.id == AT_DICTIONARY
+        var kids = 0 if encoded else len(a.children)
         var kidptr = 0
         if kids:
             kidptr = blk.take(kids * 8)
         var fmt = blk.put_cstring(a.type.format())
-        var nm = blk.put_cstring(a.name)
+        var nm = blk.put_cstring(names[i])
         var md = _metadata_bytes(a)
         var mdp = 0
         if len(md):
@@ -410,9 +520,13 @@ def _export_schema(
         w[1] = Int64(blk.address_of(nm))
         w[2] = Int64(blk.address_of(mdp)) if mdp else 0
         w[3] = ARROW_FLAG_NULLABLE if a.nullable else 0
+        if encoded and a.type.ordered:
+            w[3] |= ARROW_FLAG_DICTIONARY_ORDERED
         w[4] = Int64(kids)
         w[5] = Int64(blk.address_of(kidptr)) if kids else 0
         w[6] = 0
+        if encoded:
+            w[6] = Int64(blk.address_of(structs + index[a.children[0]] * 72))
         w[7] = 0
         w[8] = Int64(blk.address()) if i == 0 else 0
         _store_schema_release(blk.address_of(structs + i * 72), i == 0)
@@ -469,7 +583,8 @@ def _export_array(arena: ArrayArena, root: Int, order: List[Int]) raises -> Int:
     var structs = blk.take(n * 80)
     for i in range(n):
         ref a = arena.nodes[order[i]]
-        var kids = len(a.children)
+        var encoded = a.type.id == AT_DICTIONARY
+        var kids = 0 if encoded else len(a.children)
         var nbuf = n_buffers_for(a)
         var kidptr = 0
         if kids:
@@ -517,6 +632,8 @@ def _export_array(arena: ArrayArena, root: Int, order: List[Int]) raises -> Int:
         w[5] = Int64(blk.address_of(bufptr)) if nbuf else 0
         w[6] = Int64(blk.address_of(kidptr)) if kids else 0
         w[7] = 0
+        if encoded:
+            w[7] = Int64(blk.address_of(structs + index[a.children[0]] * 80))
         w[8] = 0
         w[9] = Int64(blk.address()) if i == 0 else 0
         _store_array_release(blk.address_of(structs + i * 80), i == 0)
@@ -536,6 +653,7 @@ def export_c(arena: ArrayArena, root: Int) raises -> ExportedArray:
     """Export one array of an arena over the Arrow C Data Interface."""
     var order = List[Int]()
     _collect(arena, root, order)
+    _check_encoded(arena, order)
     var schema = _export_schema(arena, root, order)
     var array = _export_array(arena, root, order)
     return ExportedArray(array, schema)

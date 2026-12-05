@@ -31,6 +31,7 @@ the producer we did not write at all.
 from arrow_mlake import (
     AT_BOOL,
     AT_BINARY,
+    AT_DICTIONARY,
     AT_INT64,
     AT_LARGE_BINARY,
     AT_LARGE_UTF8,
@@ -83,6 +84,8 @@ def _values_extent(a: ArrayData) raises -> Int:
             Int(a.large_offsets[a.length]) if len(a.large_offsets)
             > a.length else 0
         )
+    if i == AT_DICTIONARY:
+        return a.type.index_width() * a.length
     return a.type.fixed_width() * a.length
 
 

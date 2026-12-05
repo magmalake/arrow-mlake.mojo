@@ -20,6 +20,16 @@ them:
 | list / map | validity, offsets (i32) + one child |
 | large list | validity, offsets (i64) + one child |
 | struct | validity + N children |
+| dictionary | validity, indices + one child, the dictionary's values |
+| run-end encoded | no buffers + two children, the run ends and the values |
+
+A dictionary array's `values` are its indices, as wide as
+`type.index_id` says, and its one child is the dictionary. A run-end encoded
+array's first child holds each run's end (the row after its last, counted
+from the array's start) and its second child one value per run; the array's
+own `length` is the number of rows the runs cover. Neither has a fixed
+width or counts as nested, so code that reads only the types it knows
+refuses both instead of reading indices as values.
 """
 
 from std.memory import ArcPointer
@@ -54,6 +64,8 @@ comptime AT_LIST = 23
 comptime AT_LARGE_LIST = 24
 comptime AT_STRUCT = 25
 comptime AT_MAP = 26
+comptime AT_DICTIONARY = 27
+comptime AT_RUN_END_ENCODED = 28
 
 # Time units.
 comptime TU_SECOND = 0
@@ -97,6 +109,11 @@ struct ArrowType(Copyable, Movable, Writable):
     """`"UTC"` for a UTC-adjusted timestamp, empty for a local one."""
     var extension: String
     """An Arrow extension name such as `arrow.uuid`, or empty."""
+    var index_id: Int
+    """For `AT_DICTIONARY`, the integer type of the indices (`AT_INT8` to
+    `AT_UINT64`)."""
+    var ordered: Bool
+    """For `AT_DICTIONARY`, whether the dictionary's order is meaningful."""
 
     def __init__(out self, id: Int):
         self.id = id
@@ -106,6 +123,8 @@ struct ArrowType(Copyable, Movable, Writable):
         self.unit = TU_MICRO
         self.tz = String()
         self.extension = String()
+        self.index_id = AT_INT32
+        self.ordered = False
 
     def __init__(out self):
         self = ArrowType(AT_NULL)
@@ -146,9 +165,20 @@ struct ArrowType(Copyable, Movable, Writable):
             return self.byte_width
         return 0
 
+    def index_width(self) -> Int:
+        """Bytes per index of an `AT_DICTIONARY` array, or 0 for any other
+        type."""
+        if self.id != AT_DICTIONARY:
+            return 0
+        return _int_width(self.index_id)
+
     def format(self) -> String:
-        """The Arrow C Data Interface format string for this type."""
+        """The Arrow C Data Interface format string for this type. A
+        dictionary's is its index type's: the C schema says the rest with
+        its `dictionary` pointer."""
         var i = self.id
+        if i == AT_DICTIONARY:
+            i = self.index_id
         match i:
             case == AT_NULL:
                 return String("n")
@@ -202,6 +232,8 @@ struct ArrowType(Copyable, Movable, Writable):
                 return String("+s")
             case == AT_MAP:
                 return String("+m")
+            case == AT_RUN_END_ENCODED:
+                return String("+r")
             case _:
                 return String("n")
 
@@ -222,6 +254,11 @@ struct ArrowType(Copyable, Movable, Writable):
             case == AT_TIME32 | == AT_TIME64:
                 writer.write("time", 32 if i == AT_TIME32 else 64)
                 writer.write("[", unit_name(self.unit), "]")
+            case == AT_DICTIONARY:
+                writer.write("dictionary<indices=", _type_name(self.index_id))
+                if self.ordered:
+                    writer.write(", ordered")
+                writer.write(">")
             case _:
                 writer.write(_type_name(i))
         if self.extension:
@@ -257,10 +294,25 @@ def _type_name(i: Int) -> String:
         String("large_list"),
         String("struct"),
         String("map"),
+        String("dictionary"),
+        String("run_end_encoded"),
     ]
     if i < 0 or i >= len(names):
         return String("?")
     return names[i].copy()
+
+
+def _int_width(id: Int) -> Int:
+    """Bytes in an integer type, or 0 if `id` is not one."""
+    if id == AT_INT8 or id == AT_UINT8:
+        return 1
+    if id == AT_INT16 or id == AT_UINT16:
+        return 2
+    if id == AT_INT32 or id == AT_UINT32:
+        return 4
+    if id == AT_INT64 or id == AT_UINT64:
+        return 8
+    return 0
 
 
 # ── constructors for the common types ──────────────────────────────────────
@@ -295,6 +347,21 @@ def at_time(unit: Int) -> ArrowType:
     var t = ArrowType(AT_TIME32 if unit <= TU_MILLI else AT_TIME64)
     t.unit = unit
     return t^
+
+
+def at_dictionary(index_id: Int = AT_INT32, ordered: Bool = False) -> ArrowType:
+    """A dictionary-encoded array whose indices are `index_id` integers.
+    What the dictionary holds is its child's type."""
+    var t = ArrowType(AT_DICTIONARY)
+    t.index_id = index_id
+    t.ordered = ordered
+    return t^
+
+
+def at_run_end_encoded() -> ArrowType:
+    """A run-end encoded array. Its two children say the rest: the run
+    ends (`int16`, `int32` or `int64`, never null) and the values."""
+    return ArrowType(AT_RUN_END_ENCODED)
 
 
 # ── validity bitmaps ───────────────────────────────────────────────────────
@@ -643,3 +710,58 @@ def store_u32(mut buf: List[UInt8], v: UInt32):
 def store_u64(mut buf: List[UInt8], v: UInt64):
     for k in range(8):
         buf.append(UInt8((v >> UInt64(8 * k)) & 0xFF))
+
+
+# ── dictionary and run-end encoded arrays ──────────────────────────────────
+
+
+@always_inline
+def load_int(buf: Span[UInt8, _], i: Int, id: Int) -> Int:
+    """Element `i` of a buffer of `id` integers (`AT_INT8` to `AT_UINT64`),
+    widened to `Int`; 0 for a type that is not an integer."""
+    var p = buf.unsafe_ptr()
+    if id == AT_INT32:
+        return Int(p.unsafe_bitcast[Int32]().unsafe_load[alignment=1](i))
+    if id == AT_INT64:
+        return Int(p.unsafe_bitcast[Int64]().unsafe_load[alignment=1](i))
+    if id == AT_INT16:
+        return Int(p.unsafe_bitcast[Int16]().unsafe_load[alignment=1](i))
+    if id == AT_INT8:
+        return Int(p.unsafe_bitcast[Int8]().unsafe_load[alignment=1](i))
+    if id == AT_UINT32:
+        return Int(p.unsafe_bitcast[UInt32]().unsafe_load[alignment=1](i))
+    if id == AT_UINT64:
+        return Int(p.unsafe_bitcast[UInt64]().unsafe_load[alignment=1](i))
+    if id == AT_UINT16:
+        return Int(p.unsafe_bitcast[UInt16]().unsafe_load[alignment=1](i))
+    if id == AT_UINT8:
+        return Int(p[unsafe_offset=i])
+    return 0
+
+
+@always_inline
+def dictionary_index(a: ArrayData, i: Int) -> Int:
+    """Which entry of its dictionary (`a.children[0]`) row `i` of an
+    `AT_DICTIONARY` array holds. Meaningless where the row is null."""
+    return load_int(Span(a.values), i, a.type.index_id)
+
+
+def run_end(run_ends: ArrayData, k: Int) -> Int:
+    """Where run `k` stops: the row after its last. `run_ends` is the first
+    child of an `AT_RUN_END_ENCODED` array."""
+    return load_int(Span(run_ends.values), k, run_ends.type.id)
+
+
+def find_run(run_ends: ArrayData, row: Int) -> Int:
+    """The run holding `row`: the first whose end is past it. `row` must be
+    below the array's length. A binary search, so walk the runs in order
+    instead when reading every row."""
+    var lo = 0
+    var hi = run_ends.length
+    while lo < hi:
+        var mid = (lo + hi) // 2
+        if run_end(run_ends, mid) > row:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo

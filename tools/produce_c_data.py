@@ -174,6 +174,65 @@ CASES = [
         ),
         "+s",
     ),
+    # Dictionary-encoded: the format is the index type's, and the values hang
+    # off the structs' `dictionary` pointers.
+    ("dictionary", pa.array(["a", "b", None, "a", "c"]).dictionary_encode(), "i"),
+    (
+        "dictionary_int8_ordered",
+        pa.DictionaryArray.from_arrays(
+            pa.array([2, 0, None, 1, 2], pa.int8()),
+            pa.array(["lo", "mid", "hi"]),
+            ordered=True,
+        ),
+        "c",
+    ),
+    (
+        "dictionary_uint16_of_int64",
+        pa.DictionaryArray.from_arrays(
+            pa.array([0, 1, 1, 0], pa.uint16()), pa.array([10**12, -7])
+        ),
+        "S",
+    ),
+    (
+        "list_of_dictionary",
+        pa.array(
+            [["x", "y"], None, ["x"]],
+            pa.list_(pa.dictionary(pa.int32(), pa.string())),
+        ),
+        "+l",
+    ),
+    # Run-end encoded: no buffers, a child of run ends and a child of values.
+    (
+        "run_end_encoded",
+        pa.RunEndEncodedArray.from_arrays([3, 5, 9], ["a", None, "b"]),
+        "+r",
+    ),
+    (
+        "run_end_encoded_int16",
+        pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 4], pa.int16()), pa.array([1.5, -2.5])
+        ),
+        "+r",
+    ),
+    (
+        "run_end_encoded_int64_of_dictionary",
+        pa.RunEndEncodedArray.from_arrays(
+            pa.array([2, 3, 7], pa.int64()),
+            pa.array(["p", "q", "p"]).dictionary_encode(),
+        ),
+        "+r",
+    ),
+    (
+        "struct_of_encoded",
+        pa.StructArray.from_arrays(
+            [
+                pa.array(["a", "b", "a", "a"]).dictionary_encode(),
+                pa.RunEndEncodedArray.from_arrays([1, 4], [7, 8]),
+            ],
+            names=["d", "r"],
+        ),
+        "+s",
+    ),
 ]
 
 # A producer's `offset` is a slice, and `ArrayData` has no field for one, so
@@ -201,6 +260,32 @@ SLICES = [
         ),
         "+m",
     ),
+    # A sliced dictionary array narrows its indices and keeps the whole
+    # dictionary. A sliced run-end encoded array keeps every run and says
+    # where its rows start, so the importer has to find the runs it touches.
+    (
+        "dictionary",
+        pa.array([f"w{i % 4}" for i in range(20)] + [None]).dictionary_encode(),
+        "i",
+    ),
+    (
+        "run_end_encoded",
+        pa.RunEndEncodedArray.from_arrays(
+            [2, 3, 7, 12, 13, 21], ["a", "b", None, "c", "d", "e"]
+        ),
+        "+r",
+    ),
+    (
+        "struct_of_encoded",
+        pa.StructArray.from_arrays(
+            [
+                pa.array([f"w{i % 3}" for i in range(21)]).dictionary_encode(),
+                pa.RunEndEncodedArray.from_arrays([5, 6, 21], [1, 2, 3]),
+            ],
+            names=["d", "r"],
+        ),
+        "+s",
+    ),
 ]
 
 failures = []
@@ -226,13 +311,22 @@ def check_case(name, arr, want_format):
         failures.append(f"{name}: length {length} != {len(arr)}")
     if nulls != arr.null_count:
         failures.append(f"{name}: null_count {nulls} != {arr.null_count}")
-    want_children = arr.type.num_fields
+    # A dictionary array has no fields; its one child here is its values.
+    want_children = (
+        1 if pa.types.is_dictionary(arr.type) else arr.type.num_fields
+    )
     if children != want_children:
         failures.append(f"{name}: n_children {children} != {want_children}")
     got = roundtrip(arr)
     if got is None:
         failures.append(f"{name}: roundtrip returned an error")
         return
+    try:
+        got.validate(full=True)
+    except pa.ArrowInvalid as e:
+        failures.append(f"{name}: what came back is not valid: {e}")
+    if got.type != arr.type:
+        failures.append(f"{name}: type {got.type} != {arr.type}")
     if not got.equals(arr):
         failures.append(
             f"{name}: round trip differs\n  got : {got}\n  want: {arr}"
@@ -363,6 +457,34 @@ rc = lib.am_import_describe(ctypes.addressof(a), ctypes.addressof(s), buf, len(b
 text = buf.value.decode("utf-8", "replace")
 if rc == 0 or "run past the end of its child" not in text:
     failures.append(f"malformed child length: rc={rc} {text!r}")
+else:
+    checked += 1
+
+# A dictionary index past the dictionary, and a run-end encoded array whose
+# runs stop short of its rows: both name memory the producer never gave us.
+
+arr = pa.DictionaryArray.from_arrays(
+    pa.array([0, 1, 0], pa.int32()), pa.array(["a", "b"])
+)
+a, s = exported(arr)
+dict_ptr = ctypes.c_int64.from_address(ctypes.addressof(a) + 56).value
+ctypes.c_int64.from_address(dict_ptr).value = 1  # the dictionary claims one entry
+buf = ctypes.create_string_buffer(4096)
+rc = lib.am_import_describe(ctypes.addressof(a), ctypes.addressof(s), buf, len(buf))
+text = buf.value.decode("utf-8", "replace")
+if rc == 0 or "is outside a dictionary of 1" not in text:
+    failures.append(f"malformed dictionary index: rc={rc} {text!r}")
+else:
+    checked += 1
+
+arr = pa.RunEndEncodedArray.from_arrays([2, 5], ["a", "b"])
+a, s = exported(arr)
+ctypes.c_int64.from_address(ctypes.addressof(a)).value = 6  # one row too many
+buf = ctypes.create_string_buffer(4096)
+rc = lib.am_import_describe(ctypes.addressof(a), ctypes.addressof(s), buf, len(buf))
+text = buf.value.decode("utf-8", "replace")
+if rc == 0 or "runs end before its rows do" not in text:
+    failures.append(f"malformed run ends: rc={rc} {text!r}")
 else:
     checked += 1
 

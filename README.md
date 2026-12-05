@@ -53,15 +53,15 @@ integer width, `float16`/`float32`/`float64`, `utf8` and `large_utf8`, `binary`
 and `large_binary`, `fixed_size_binary`, `decimal128`, `date32`, `time32`,
 `time64`, `timestamp` (with time zone), and the four nested shapes — `list`,
 `large_list`, `struct` and `map` — plus Arrow extension types, whose
-`ARROW:extension:name` travels as C metadata. Anything else is an **error
-carrying the format string**, never a guess: unions, run-end encoding, list
-views, fixed-size lists, `date64`, durations, intervals, decimal32/64/256 and
-the view types are named and refused. Guessing at an unrecognised format would
-mean reinterpreting somebody else's buffer, which is the one failure mode that
-produces wrong numbers silently rather than an error.
-
-Dictionary-encoded arrays are refused as well; there is no dictionary in
-`ArrayData` to put one in.
+`ARROW:extension:name` travels as C metadata. Dictionary-encoded and run-end
+encoded arrays of any of those are held as they arrive, not decoded (see
+[Dictionary and run-end encoded arrays](#dictionary-and-run-end-encoded-arrays)).
+Anything else is an **error carrying the format string**, never a guess:
+unions, list views, fixed-size lists, `date64`, durations, intervals,
+decimal32/64/256 and the view types are named and refused. Guessing at an
+unrecognised format would mean reinterpreting somebody else's buffer, which is
+the one failure mode that produces wrong numbers silently rather than an
+error.
 
 ## API
 
@@ -147,11 +147,46 @@ print(len(s.batches), "batches;", s.schema.num_columns(), "columns")
 ```
 
 Every type above goes both ways, nested to any depth, with each field's
-nullability, its extension name and its `PARQUET:field_id`. Dictionary
-encoding, compression and the IPC *file* format are not implemented, and a
-stream that uses them is refused with an error naming the feature. The reader
+nullability, its extension name and its `PARQUET:field_id`. A dictionary goes
+ahead of the batches that use it, once if every batch shares it and again when
+it changes; delta dictionaries are refused by name. `read_ipc_file` reads the
+IPC *file* format, and compressed bodies go through a codec the caller passes
+(see `arrow_mlake.ipc`). The reader
 bounds-checks every FlatBuffers offset and every buffer against the message
 body, and copies the buffers into the `ArrayData`, as the C import does.
+
+### Dictionary and run-end encoded arrays
+
+Engines send low-cardinality and repetitive columns in these two layouts, and
+both are kept as they are, in the arena, with what a plain array holds in
+buffers held in children instead:
+
+| type | `values` | children |
+|---|---|---|
+| `AT_DICTIONARY` | the indices, `type.index_id` integers | one: the dictionary's values |
+| `AT_RUN_END_ENCODED` | none | two: each run's end, and one value per run |
+
+```mojo
+from arrow_mlake import AT_DICTIONARY, dictionary_index, find_run, run_end
+
+ref a = batch.column(0)
+if a.type.id == AT_DICTIONARY:
+    ref words = batch.arena.nodes[a.children[0]]
+    for i in range(a.length):
+        if a.is_valid(i):
+            var k = dictionary_index(a, i)     # row i is words[k]
+```
+
+A run-end encoded array's `length` is its rows; run `k` covers the rows from
+`run_end(ends, k - 1)` up to `run_end(ends, k)`, and `find_run(ends, row)` is
+the run a row falls in. It has no validity bitmap: a null row is a null value.
+
+Neither has a fixed width or counts as nested, and the `column_*` accessors
+refuse both by name, so code written for plain arrays gets an error and never
+an index mistaken for a value. An import checks every index against its
+dictionary and every run end against the rows, and cuts a sliced run-end
+encoded array down to the runs its window touches. Shared-memory export
+(`export_shared`) does not publish them.
 
 ### Importing without copying
 
@@ -161,9 +196,10 @@ When the release callback is ours (`ImportedArray.into_batch`/`into_arena`,
 that borrows holds an `ArcPointer[ForeignBuffers]` (`ArrayData.foreign`) that
 calls the producer's `release` once, when the last such node is destroyed.
 
-* **Borrowed:** every fixed-width type, utf8/binary (large too), and lists,
-  maps and structs of those, sliced or not.
-* **Copied anyway:** bool values, a validity bitmap that starts mid-byte, and
+* **Borrowed:** every fixed-width type, utf8/binary (large too), dictionary
+  indices, run ends, and lists, maps and structs of those, sliced or not.
+* **Copied anyway:** the run ends of a sliced run-end encoded array, bool
+  values, a validity bitmap that starts mid-byte, and
   offsets that don't start at zero or aren't aligned (they are rebased; the
   values they index are still borrowed). `import_c` and `import_batch_c` only
   borrow the pair, so they copy everything.
@@ -224,7 +260,7 @@ and a permuted arena that the layout check must catch and the value check must
 not.
 
 `verify-c-import` is the cross-language gate, and the one that matters: pyarrow
-*produces* 63 cases — arrays, a sliced array, a `RecordBatchReader` stream —
+*produces* 86 cases — arrays, sliced arrays, a `RecordBatchReader` stream —
 `_export_to_c` moves them over, and this imports them and exports them straight
 back for pyarrow to compare with what it sent. An importer checked only against
 our own exporter would prove the two agree and nothing else.
@@ -233,7 +269,9 @@ our own exporter would prove the two agree and nothing else.
 the test corpus as written here, validates every buffer and writes it back
 with its own writer, and that is compared with the corpus. Then pyarrow
 writes batches of every supported type, sliced and nested, and this reads
-them and writes them again for pyarrow to compare with what it sent.
+them and writes them again for pyarrow to compare with what it sent. Both
+directions run again for dictionary and run-end encoded columns, with
+dictionaries that change between batches.
 
 ## License
 

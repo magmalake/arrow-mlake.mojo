@@ -20,6 +20,7 @@ Seven modules, and no dependencies on anything but `std`:
 * `arrow_mlake.arrow` — `ArrowType`, `ArrayData` and `ArrayArena`: one Arrow
   array as the columnar spec lays it out, with nesting held in an arena
   because Mojo does not allow a struct to contain a `List` of itself.
+  Dictionary and run-end encoded arrays are held as they are, not decoded.
 * `arrow_mlake.carrow` — the C Data Interface outbound. `export_c` turns an
   array into an `ArrowSchema`/`ArrowArray` pair any Arrow implementation can
   consume.
@@ -45,6 +46,7 @@ from arrow_mlake.arrow import (
     AT_BOOL,
     AT_DATE32,
     AT_DECIMAL128,
+    AT_DICTIONARY,
     AT_FIXED_SIZE_BINARY,
     AT_FLOAT16,
     AT_FLOAT32,
@@ -59,6 +61,7 @@ from arrow_mlake.arrow import (
     AT_LIST,
     AT_MAP,
     AT_NULL,
+    AT_RUN_END_ENCODED,
     AT_STRUCT,
     AT_TIME32,
     AT_TIME64,
@@ -78,7 +81,9 @@ from arrow_mlake.arrow import (
     ForeignBuffers,
     at,
     at_decimal,
+    at_dictionary,
     at_fixed,
+    at_run_end_encoded,
     at_time,
     at_timestamp,
     bit_fill_valid,
@@ -86,12 +91,16 @@ from arrow_mlake.arrow import (
     bit_set,
     bitmap_bytes,
     borrowed_list,
+    dictionary_index,
+    find_run,
     is_borrowed,
     load_f32,
     load_f64,
     load_i32,
     load_i64,
+    load_int,
     load_u64,
+    run_end,
     store_u32,
     store_u64,
     unit_name,
@@ -109,6 +118,7 @@ from arrow_mlake.batch import (
     array_str_into,
 )
 from arrow_mlake.carrow import (
+    ARROW_FLAG_DICTIONARY_ORDERED,
     ARROW_FLAG_NULLABLE,
     CArrowArray,
     CArrowSchema,

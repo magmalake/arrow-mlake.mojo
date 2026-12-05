@@ -27,7 +27,8 @@ in the producer's memory: each `ArrayData` list is a capacity-0 view
 (`arrow_mlake.arrow.borrowed_list`), and every node that borrows holds an
 `ArcPointer[ForeignBuffers]` that runs the producer's `release` once, when the
 last such node dies. Borrowed for all fixed-width types, utf8/binary (large
-too), and lists, maps and structs of those. Copied even then: bool values, a
+too), dictionary indices, and lists, maps and structs of those. Copied even
+then: the run ends of a run-end encoded array that is a slice, bool values, a
 validity bitmap that starts mid-byte, and offsets that don't start at zero or
 are misaligned (rebased; the values are still borrowed). Imported arrays are
 read-only, since writing an element writes the producer's buffer. Growing a
@@ -77,6 +78,7 @@ from arrow_mlake.arrow import (
     AT_BOOL,
     AT_DATE32,
     AT_DECIMAL128,
+    AT_DICTIONARY,
     AT_FIXED_SIZE_BINARY,
     AT_FLOAT16,
     AT_FLOAT32,
@@ -91,6 +93,7 @@ from arrow_mlake.arrow import (
     AT_LIST,
     AT_MAP,
     AT_NULL,
+    AT_RUN_END_ENCODED,
     AT_STRUCT,
     AT_TIME32,
     AT_TIME64,
@@ -108,9 +111,14 @@ from arrow_mlake.arrow import (
     ArrayData,
     ArrowType,
     ForeignBuffers,
+    at_dictionary,
+    bit_get,
     borrowed_list,
+    dictionary_index,
+    run_end,
 )
 from arrow_mlake.carrow import (
+    ARROW_FLAG_DICTIONARY_ORDERED,
     ARROW_FLAG_NULLABLE,
     ArrayReleaseFn,
     CArrowArray,
@@ -371,12 +379,10 @@ def parse_format(fmt: StringSpan) raises -> ArrowType:
                 return ArrowType(AT_STRUCT)
             if rest[0] == ord("m"):
                 return ArrowType(AT_MAP)
+            if rest[0] == ord("r"):
+                return ArrowType(AT_RUN_END_ENCODED)
         return _unsupported(
-            fmt,
-            (
-                "unions, run-end encoding, list views and fixed-size lists are"
-                " not read"
-            ),
+            fmt, "unions, list views and fixed-size lists are not read"
         )
 
     return _unsupported(fmt, "unknown format")
@@ -388,6 +394,8 @@ def n_children_for_type(id: Int) -> Int:
         return 1
     if id == AT_STRUCT:
         return -1
+    if id == AT_RUN_END_ENCODED:
+        return 2
     return 0
 
 
@@ -640,10 +648,19 @@ def _import_node(
 
     var fmt = _cstring(sch.format)
     var type = parse_format(fmt)
-    _check(
-        sch.dictionary == 0 and arr.dictionary == 0,
-        "dictionary-encoded arrays are not read",
-    )
+    if sch.dictionary != 0 or arr.dictionary != 0:
+        # The format string of a dictionary-encoded array is its index type;
+        # the two `dictionary` pointers say what the indices select from.
+        _check(
+            sch.dictionary != 0 and arr.dictionary != 0,
+            "ArrowSchema and ArrowArray disagree on having a dictionary",
+        )
+        var index_id = type.id
+        type = at_dictionary(
+            index_id, (sch.flags & ARROW_FLAG_DICTIONARY_ORDERED) != 0
+        )
+        if type.index_width() == 0:
+            _ = _unsupported(fmt, "dictionary indices must be integers")
 
     var want_buffers = n_buffers_for_type(type.id)
     if Int(arr.n_buffers) != want_buffers:
@@ -791,6 +808,29 @@ def _import_node(
                     arena, child_a, child_s, phys, count, depth + 1, owner
                 )
             )
+    elif type.id == AT_DICTIONARY:
+        var width = type.index_width()
+        var vbuf = _offset_at(bufs, 1, True)
+        _check(vbuf != 0 or count == 0, "a dictionary array with NULL indices")
+        values = _bytes(vbuf, phys * width, count * width, borrow)
+        borrowed = borrowed or (borrow and count > 0)
+        # The dictionary is its own array with its own length and offset, so
+        # the window narrows the indices and never the dictionary.
+        var dict_len = Int(_c_array(arr.dictionary)[].length)
+        _check(dict_len >= 0, "negative dictionary length")
+        kids.append(
+            _import_node(
+                arena,
+                arr.dictionary,
+                sch.dictionary,
+                0,
+                dict_len,
+                depth + 1,
+                owner,
+            )
+        )
+    elif type.id == AT_RUN_END_ENCODED:
+        _import_runs(arena, arr, sch, phys, count, depth, owner, kids)
     elif type.id != AT_NULL:
         var width = type.fixed_width()
         if type.id == AT_BOOL:
@@ -834,8 +874,102 @@ def _import_node(
     node.large_offsets = large_offsets^
     node.values = values^
     node.children = kids^
+    if node.type.id == AT_DICTIONARY:
+        # An index past the dictionary is a read past somebody's buffer the
+        # first time a consumer follows it. Null rows may hold anything.
+        var dict_len = arena.nodes[node.children[0]].length
+        var check_valid = node.null_count > 0
+        for i in range(count):
+            if check_valid and not bit_get(Span(node.validity), i):
+                continue
+            var at = dictionary_index(node, i)
+            if at < 0 or at >= dict_len:
+                raise Error(
+                    String(
+                        "arrow_mlake.carrow: dictionary index ",
+                        at,
+                        " at row ",
+                        i,
+                        " is outside a dictionary of ",
+                        dict_len,
+                    )
+                )
     swap(arena.nodes[me], node)
     return me
+
+
+def _import_runs(
+    mut arena: ArrayArena,
+    arr: CArrowArray,
+    sch: CArrowSchema,
+    phys: Int,
+    count: Int,
+    depth: Int,
+    owner: Optional[ArcPointer[ForeignBuffers]],
+    mut kids: List[Int],
+) raises:
+    """The two children of a run-end encoded array, narrowed to the rows
+    `[phys, phys + count)`.
+
+    A run-end encoded array's `offset` and `length` count rows, and its
+    children are not sliced to match: the producer leaves every run in place
+    and expects the consumer to find the ones the window touches. `ArrayData`
+    has no offset, so that is done here once. The runs the window touches are
+    kept, their ends are rebased to count from the window's start, and the
+    last is cut to the window's end. A window that is the whole array keeps
+    the producer's run ends as they are, borrowed when there is an owner.
+    """
+    var ends_a = _offset_at(arr.children, 0, True)
+    var ends_s = _offset_at(sch.children, 0, True)
+    var vals_a = _offset_at(arr.children, 1, True)
+    var vals_s = _offset_at(sch.children, 1, True)
+    _check(
+        ends_a != 0 and ends_s != 0 and vals_a != 0 and vals_s != 0,
+        "NULL run-end encoded child",
+    )
+    var runs = Int(_c_array(ends_a)[].length)
+    _check(runs >= 0, "negative run count")
+    var ends = _import_node(arena, ends_a, ends_s, 0, runs, depth + 1, owner)
+    var id = arena.nodes[ends].type.id
+    _check(
+        id == AT_INT16 or id == AT_INT32 or id == AT_INT64,
+        "run ends must be int16, int32 or int64",
+    )
+    _check(arena.nodes[ends].null_count == 0, "run ends cannot be null")
+    var prev = 0
+    for k in range(runs):
+        var e = run_end(arena.nodes[ends], k)
+        _check(e > prev, "run ends are not strictly increasing")
+        prev = e
+    var stop = phys + count
+    _check(
+        count == 0 or prev >= stop,
+        "a run-end encoded array's runs end before its rows do",
+    )
+    var first = 0
+    var kept = 0
+    if count > 0:
+        while run_end(arena.nodes[ends], first) <= phys:
+            first += 1
+        var last = first
+        while run_end(arena.nodes[ends], last) < stop:
+            last += 1
+        kept = last - first + 1
+    if not (first == 0 and kept == runs and phys == 0 and prev == stop):
+        var width = arena.nodes[ends].type.fixed_width()
+        var rebased = List[UInt8]()
+        rebased.reserve(kept * width)
+        for k in range(kept):
+            var e = min(run_end(arena.nodes[ends], first + k), stop) - phys
+            for b in range(width):
+                rebased.append(UInt8((e >> (8 * b)) & 0xFF))
+        arena.nodes[ends].values = rebased^
+        arena.nodes[ends].length = kept
+        arena.nodes[ends].foreign = None
+    kids.append(ends)
+    kids.append(
+        _import_node(arena, vals_a, vals_s, first, kept, depth + 1, owner)
+    )
 
 
 def import_c(mut arena: ArrayArena, array: Int, schema: Int) raises -> Int:

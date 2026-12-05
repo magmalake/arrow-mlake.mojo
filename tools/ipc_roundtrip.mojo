@@ -3,17 +3,30 @@
     ipc-roundtrip write OUT        the test corpus as an IPC stream
     ipc-roundtrip copy IN OUT      read a stream, write it back out
     ipc-roundtrip check IN         read a stream, compare it with the corpus
+    ipc-roundtrip write-encoded OUT   the dictionary and run-end encoded
+                                      corpus, twice, as an IPC stream
+    ipc-roundtrip check-encoded IN    read a stream, compare both batches
+                                      with that corpus
 """
 
 from std.sys import argv
 
-from build_arrays import SAMPLE_ROWS, sample_arena
+from build_arrays import SAMPLE_ROWS, encoded_arena, sample_arena
 from carrow_check import assert_same_array
 from arrow_mlake import RecordBatch, read_ipc_stream, write_ipc_stream
 
 
 def _sample() raises -> RecordBatch:
     var built = sample_arena()
+    var b = RecordBatch()
+    b.arena = built[0].copy()
+    b.roots = built[1].copy()
+    b.num_rows = SAMPLE_ROWS
+    return b^
+
+
+def _encoded() raises -> RecordBatch:
+    var built = encoded_arena(SAMPLE_ROWS)
     var b = RecordBatch()
     b.arena = built[0].copy()
     b.roots = built[1].copy()
@@ -67,5 +80,27 @@ def main() raises:
                 String("pyarrow.", want.name(c)),
             )
         print("checked", want.num_columns(), "columns")
+    elif mode == "write-encoded":
+        _write(String(args[2]), write_ipc_stream([_encoded(), _encoded()]))
+    elif mode == "check-encoded":
+        var s = read_ipc_stream(Span(_read(String(args[2]))))
+        var want = _encoded()
+        if len(s.batches) != 2:
+            raise Error(
+                "check-encoded: expected two batches, got ", len(s.batches)
+            )
+        for b in range(2):
+            ref got = s.batches[b]
+            if got.num_columns() != want.num_columns():
+                raise Error("check-encoded: column count differs")
+            for c in range(want.num_columns()):
+                assert_same_array(
+                    want.arena,
+                    want.roots[c],
+                    got.arena,
+                    got.roots[c],
+                    String("pyarrow.", want.name(c)),
+                )
+        print("checked", want.num_columns(), "encoded columns twice")
     else:
         raise Error("unknown mode ", mode)

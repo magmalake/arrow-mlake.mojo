@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Dictionary and run-end encoded arrays (`AT_DICTIONARY`, `AT_RUN_END_ENCODED`), over the C Data Interface and IPC, both ways.
+
 ### Fixed
 
 - Docs said `append` on a zero-copy imported list was safe; it overflows. `reserve` or `own_buffers()` first.
