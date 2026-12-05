@@ -30,9 +30,10 @@ last such node dies. Borrowed for all fixed-width types, utf8/binary (large
 too), and lists, maps and structs of those. Copied even then: bool values, a
 validity bitmap that starts mid-byte, and offsets that don't start at zero or
 are misaligned (rebased; the values are still borrowed). Imported arrays are
-read-only, since writing an element writes the producer's buffer; pushing to a
-list moves it into memory of its own first. `import_c` and `import_batch_c`
-only borrow the pair, so they copy.
+read-only, since writing an element writes the producer's buffer. Growing a
+borrowed list needs `own_buffers()` or a `reserve` first: `append` alone
+overflows (see `arrow_mlake.arrow.borrowed_list`). `import_c` and
+`import_batch_c` only borrow the pair, so they copy.
 
 **Who releases what.** The C Data Interface makes the *consumer* responsible
 for the structs it is handed: it calls the root's `release`, which frees the

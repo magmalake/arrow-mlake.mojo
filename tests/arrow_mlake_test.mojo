@@ -1260,15 +1260,37 @@ def test_borrowed_arrays_moved_elsewhere_keep_the_producer_alive() raises:
     assert_equal(pair.releases(), 1)
 
 
-def test_pushing_to_a_borrowed_list_moves_it_out_first() raises:
+def test_reserving_room_moves_a_borrowed_list_out_before_a_push() raises:
+    """`reserve` gives the list memory of its own, sized for what it holds.
+
+    A bare `append` does not: `List` grows a capacity of 0 to 1 whatever the
+    length, so it would copy these 24 bytes into a one-byte allocation.
+    """
     var built = _id_and_name(3)
     var pair = CountedPair(built[0], built[1])
     var inner_buf = buffer_address(child_array(pair.inner(), 0), 1)
     var batch = ImportedArray(pair.array, pair.schema).into_batch()
     ref id = batch.arena.nodes[batch.roots[0]]
-    id.values.append(7)
+    id.values.reserve(len(id.values) + 1)
     assert_false(is_borrowed(id.values))
+    assert_true(id.values.capacity() >= 3 * 8 + 1)
     assert_true(Int(id.values.unsafe_ptr()) != inner_buf)
+    id.values.append(7)
+    assert_equal(len(id.values), 3 * 8 + 1)
+    assert_equal(Int(id.values[3 * 8]), 7)
+    _ = batch^
+    assert_equal(pair.releases(), 1)
+
+
+def test_own_buffers_makes_a_borrowed_array_safe_to_push_to() raises:
+    var built = _id_and_name(3)
+    var pair = CountedPair(built[0], built[1])
+    var batch = ImportedArray(pair.array, pair.schema).into_batch()
+    ref id = batch.arena.nodes[batch.roots[0]]
+    id.own_buffers()
+    assert_false(is_borrowed(id.values))
+    assert_true(id.values.capacity() >= 3 * 8)
+    id.values.append(7)
     assert_equal(len(id.values), 3 * 8 + 1)
     _ = batch^
     assert_equal(pair.releases(), 1)

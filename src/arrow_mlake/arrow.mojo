@@ -412,9 +412,14 @@ def borrowed_list[T: Copyable](addr: Int, count: Int) -> List[T]:
     """A `List` whose elements are `count` values at `addr`, not owned.
 
     The list has capacity 0, which is what makes it safe to drop: `List`
-    frees its storage only when it has capacity, and the first push, resize
-    or reserve moves the elements into a fresh allocation of its own (the
-    foreign memory is left as it was). A copy is an ordinary owned list.
+    frees its storage only when it has capacity. `reserve`, `resize` and
+    `extend` move the elements into a fresh allocation of its own (the
+    foreign memory is left as it was), and a copy is an ordinary owned list.
+
+    `append` does not: `List` grows a capacity of 0 to 1 without looking at
+    the length, so a push onto a borrowed list copies every element into a
+    one-element allocation and writes past it. Before pushing, `reserve`
+    room, or call `ArrayData.own_buffers`.
     Writing an element in place writes the producer's memory, so imported
     arrays are read-only. On a `List` layout it does not recognise, this
     copies instead.
