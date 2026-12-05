@@ -8,6 +8,8 @@ Both directions, because each catches what the other can't:
   (`validate(full=True)`), checks a few values, and writes it back out with
   its own writer. `ipc-roundtrip check` then compares pyarrow's bytes with the
   corpus, column by column.
+* **The same, for dictionary and run-end encoded columns**, with dictionaries
+  that change between batches.
 * **pyarrow writes, Mojo reads.** pyarrow builds batches of every type
   arrow-mlake holds, sliced arrays and nesting included, and writes a stream.
   `ipc-roundtrip copy` reads it and writes it again, and pyarrow checks that
@@ -177,20 +179,113 @@ def compressed_is_refused():
     raise AssertionError("a compressed stream was accepted")
 
 
-def dictionary_is_refused():
-    t = pa.table({"d": pa.array(["a", "b", "a"]).dictionary_encode()})
-    write_stream(p("dict.arrows"), t.to_batches())
+def encoded_batches():
+    """Dictionary and run-end encoded columns, bare and nested. The second
+    batch brings different dictionaries, which a stream replaces the first
+    ones with; the third goes back to sharing the second's."""
+    schema = pa.schema([
+        pa.field("d", pa.dictionary(pa.int32(), pa.string())),
+        pa.field("d8", pa.dictionary(pa.int8(), pa.int64(), ordered=True), metadata={"PARQUET:field_id": "7"}),
+        pa.field("ld", pa.list_(pa.dictionary(pa.int16(), pa.string()))),
+        pa.field("r", pa.run_end_encoded(pa.int32(), pa.string())),
+        pa.field("r16", pa.run_end_encoded(pa.int16(), pa.float64())),
+        pa.field("rd", pa.run_end_encoded(pa.int64(), pa.dictionary(pa.int32(), pa.string()))),
+        pa.field("st", pa.struct([
+            ("d", pa.dictionary(pa.uint8(), pa.string())),
+            ("r", pa.run_end_encoded(pa.int32(), pa.int64())),
+        ])),
+    ])
+
+    def batch(words, n):
+        picks = [None if i % 6 == 4 else words[i % len(words)] for i in range(n)]
+        d = pa.array(picks).dictionary_encode()
+        d8 = pa.DictionaryArray.from_arrays(
+            pa.array([i % 3 for i in range(n)], pa.int8()),
+            pa.array([len(words), 20, 30]),
+            ordered=True,
+        )
+        ld = pa.array([[words[0], words[-1]] if i % 2 else [] for i in range(n)], schema.field("ld").type)
+        ends = list(range(3, n, 3)) + [n]
+        r = pa.RunEndEncodedArray.from_arrays(
+            pa.array(ends, pa.int32()),
+            pa.array([None if k % 3 == 1 else words[k % len(words)] for k in range(len(ends))]),
+        )
+        r16 = pa.RunEndEncodedArray.from_arrays(pa.array([n], pa.int16()), pa.array([0.5]))
+        rd = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, n], pa.int64()), pa.array([words[0], words[-1]]).dictionary_encode()
+        )
+        st = pa.StructArray.from_arrays(
+            [
+                pa.DictionaryArray.from_arrays(pa.array([i % 2 for i in range(n)], pa.uint8()), pa.array(words[:2])),
+                pa.RunEndEncodedArray.from_arrays(pa.array([n], pa.int32()), pa.array([len(words)])),
+            ],
+            fields=list(schema.field("st").type),
+        )
+        return pa.RecordBatch.from_arrays([d, d8, ld, r, r16, rd, st], schema=schema)
+
+    first = batch(["red", "green", "blue"], 12)
+    second = batch(["cyan", "magenta"], 9)
+    # A slice of a run-end encoded column, which pyarrow writes with every
+    # run in place and the reader has nothing to rebase.
+    return [first, second, second, first.slice(2, 7), first.slice(0, 0)]
+
+
+def encoded_round_trip():
+    batches = encoded_batches()
+    write_stream(p("encoded.arrows"), batches)
+    out = run("copy", p("encoded.arrows"), p("encoded.back.arrows"))
+    assert out.startswith(f"copied {len(batches)} batches"), out
+    got = read_batches(p("encoded.back.arrows"))
+    assert len(got) == len(batches), len(got)
+    assert got[0].schema.equals(batches[0].schema, check_metadata=True), (
+        f"schema changed:\n{batches[0].schema}\nbecame\n{got[0].schema}"
+    )
+    for i, (want, have) in enumerate(zip(batches, got)):
+        have.validate(full=True)
+        for name in want.schema.names:
+            a, b = want.column(name), have.column(name)
+            assert a.equals(b), f"batch {i} column {name}:\n{a}\nbecame\n{b}"
+            assert a.to_pylist() == b.to_pylist(), f"batch {i} column {name} decodes differently"
+
+
+def mojo_encoded_to_pyarrow():
+    run("write-encoded", p("mojo.encoded.arrows"))
+    got = read_batches(p("mojo.encoded.arrows"))
+    assert len(got) == 2, len(got)
+    for b in got:
+        b.validate(full=True)
+    t = got[0]
+    assert t.num_rows == 11 and t.num_columns == 5, (t.num_rows, t.num_columns)
+    assert t.schema.field("d32").type == pa.dictionary(pa.int32(), pa.string())
+    assert t.schema.field("d8").type == pa.dictionary(pa.int8(), pa.string(), ordered=True)
+    assert t.schema.field("r32").type == pa.run_end_encoded(pa.int32(), pa.int64())
+    assert t.schema.field("r16").type == pa.run_end_encoded(pa.int16(), pa.string())
+    assert t.column("d32").to_pylist()[:5] == ["red", "green", "blue", None, "green"]
+    assert t.column("d8").to_pylist()[:4] == ["red", "green", "blue", "red"]
+    assert t.column("r32").to_pylist()[:7] == [100, 101, 101, None, None, None, 103]
+    assert t.column("r16").to_pylist()[:4] == ["run-0", "run-1", "run-1", "run-2"]
+    assert t.column("st").to_pylist()[1] == {"d": "y", "r": 101}
+    write_stream(p("pyarrow.encoded.arrows"), got)
+    run("check-encoded", p("pyarrow.encoded.arrows"))
+
+
+def delta_dictionaries_are_refused():
+    t1 = pa.record_batch({"d": pa.array(["a", "b", "a"]).dictionary_encode()})
+    t2 = pa.record_batch({"d": pa.DictionaryArray.from_arrays(pa.array([2, 0], pa.int32()), pa.array(["a", "b", "c"]))})
+    write_stream(p("delta.arrows"), [t1, t2], ipc.IpcWriteOptions(emit_dictionary_deltas=True))
     try:
-        run("copy", p("dict.arrows"), p("dict.back.arrows"))
+        run("copy", p("delta.arrows"), p("delta.back.arrows"))
     except RuntimeError as e:
-        assert "dictionary" in str(e), e
+        assert "delta dictionaries" in str(e), e
         return
-    raise AssertionError("a dictionary-encoded stream was accepted")
+    raise AssertionError("a delta dictionary was accepted")
 
 
 print("pyarrow", pa.__version__)
 check("Mojo writes the corpus; pyarrow reads it and writes it back; Mojo checks", mojo_to_pyarrow)
 check("pyarrow writes every type, sliced; Mojo copies it; pyarrow compares", pyarrow_to_mojo)
 check("a compressed stream is refused by name", compressed_is_refused)
-check("a dictionary-encoded stream is refused by name", dictionary_is_refused)
+check("pyarrow writes dictionary and run-end encoded columns; Mojo copies them; pyarrow compares", encoded_round_trip)
+check("Mojo writes encoded columns; pyarrow reads them and writes them back; Mojo checks", mojo_encoded_to_pyarrow)
+check("a delta dictionary is refused by name", delta_dictionaries_are_refused)
 sys.exit(1 if failures else 0)

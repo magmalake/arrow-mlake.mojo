@@ -30,8 +30,9 @@ file. `memory_region` is the half of that which already exists.
 ## Flat columns only, for now
 
 Primitive, `utf8` and `binary` columns: validity, offsets and values. Nested
-types — struct, list, map — have children, and a manifest that describes a
-tree is a bigger thing than the one here. `export_shared` raises on them
+types — struct, list, map — and dictionary and run-end encoded arrays have
+children, and a manifest that describes a tree is a bigger thing than the one
+here. `export_shared` raises on them
 rather than writing something a consumer would misread.
 """
 

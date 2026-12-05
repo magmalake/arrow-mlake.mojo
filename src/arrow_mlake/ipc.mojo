@@ -33,7 +33,8 @@ also accepts the pre-0.15 framing without the continuation marker.
 Every type `ArrayData` holds: null, bool, the eight integers, the three
 floats, utf8 and binary and their large forms, fixed-size binary,
 decimal128, date32, time32/64, timestamps with a unit and zone, list, large
-list, struct and map, nested to any depth. Fields carry their nullability
+list, struct and map, nested to any depth, and dictionary and run-end
+encoded arrays of those. Fields carry their nullability
 and two metadata keys, `ARROW:extension:name` and `PARQUET:field_id`, which
 is where `ArrowType.extension` and `ArrayData.field_id` travel.
 
@@ -61,9 +62,20 @@ var f = read_ipc_file[Lz4](Span(bytes))
 w.write[Lz4](batch, codec=LZ4_FRAME)
 ```
 
-Dictionary encoding, unions, run-end encoding and the view types are not
-implemented; a stream that uses them is rejected with an error that names
-the feature.
+## Dictionaries
+
+A dictionary-encoded column's values travel in a message of their own, a
+dictionary batch, ahead of the record batches whose indices point into it.
+`IpcWriter.write` sends each of a batch's dictionaries before the batch,
+unless it is byte for byte the one already sent for that field, so a
+dictionary shared by every batch is written once and one that changes
+replaces the last. The reader gives each batch a copy of the dictionary in
+force when it arrived. Delta dictionaries, which add to the one before, are
+not read, and a dictionary whose values are themselves dictionary-encoded
+is not written.
+
+Unions and the view types are not implemented; a stream that uses them is
+rejected with an error that names the feature.
 
 A validity bitmap is only written when an array has nulls; otherwise the
 buffer is empty, which the format allows. Reading copies each buffer into
@@ -77,6 +89,7 @@ from arrow_mlake.arrow import (
     AT_BOOL,
     AT_DATE32,
     AT_DECIMAL128,
+    AT_DICTIONARY,
     AT_FIXED_SIZE_BINARY,
     AT_FLOAT16,
     AT_FLOAT32,
@@ -91,6 +104,7 @@ from arrow_mlake.arrow import (
     AT_LIST,
     AT_MAP,
     AT_NULL,
+    AT_RUN_END_ENCODED,
     AT_STRUCT,
     AT_TIME32,
     AT_TIME64,
@@ -106,10 +120,14 @@ from arrow_mlake.arrow import (
     ArrowType,
     at,
     at_decimal,
+    at_dictionary,
     at_fixed,
     at_time,
     at_timestamp,
+    bit_get,
     bitmap_bytes,
+    dictionary_index,
+    run_end,
 )
 from arrow_mlake.batch import RecordBatch
 from arrow_mlake.flatbuf import FlatBufferBuilder, FlatReader
@@ -143,6 +161,7 @@ comptime _T_MAP = 17
 comptime _T_LARGE_BINARY = 19
 comptime _T_LARGE_UTF8 = 20
 comptime _T_LARGE_LIST = 21
+comptime _T_RUN_END_ENCODED = 22
 
 # DateUnit; Date's default is MILLISECOND
 comptime _DATE_DAY = 0
@@ -279,11 +298,91 @@ def _large_offsets(id: Int) -> Bool:
 
 def _children_for(id: Int) -> Int:
     """How many children an array of type `id` has; -1 for any number."""
-    if id == AT_LIST or id == AT_LARGE_LIST or id == AT_MAP:
+    if (
+        id == AT_LIST
+        or id == AT_LARGE_LIST
+        or id == AT_MAP
+        or id == AT_DICTIONARY
+    ):
         return 1
+    if id == AT_RUN_END_ENCODED:
+        return 2
     if id == AT_STRUCT:
         return -1
     return 0
+
+
+def _check_runs(arena: ArrayArena, node: Int) raises:
+    """A run-end encoded array's children agree with it and each other:
+    integer run ends, none null, strictly increasing, one per value, the
+    last equal to the array's rows. Checked on the way out and on the way
+    in, since a reader follows the run ends into the values."""
+    ref a = arena.nodes[node]
+    ref ends = arena.nodes[a.children[0]]
+    ref values = arena.nodes[a.children[1]]
+    var id = ends.type.id
+    if id != AT_INT16 and id != AT_INT32 and id != AT_INT64:
+        raise Error("ipc: run ends are int16, int32 or int64, not ", ends.type)
+    if ends.null_count != 0 or a.null_count != 0:
+        raise Error(
+            "ipc: run-end encoded array ",
+            a.name,
+            " has nulls outside its values",
+        )
+    if ends.length != values.length:
+        raise Error(
+            "ipc: run-end encoded array ",
+            a.name,
+            " has ",
+            ends.length,
+            " run ends for ",
+            values.length,
+            " values",
+        )
+    if len(ends.values) < ends.length * ends.type.fixed_width():
+        raise Error(
+            "ipc: run-end encoded array ", a.name, "'s run ends are short"
+        )
+    var prev = 0
+    for k in range(ends.length):
+        var e = run_end(ends, k)
+        if e <= prev:
+            raise Error(
+                "ipc: run-end encoded array ",
+                a.name,
+                "'s run ends are not strictly increasing",
+            )
+        prev = e
+    if prev != a.length:
+        raise Error(
+            "ipc: run-end encoded array ",
+            a.name,
+            " has ",
+            a.length,
+            " rows but its runs end at ",
+            prev,
+        )
+
+
+def _check_indices(a: ArrayData, entries: Int) raises:
+    """Every index of a dictionary array that is not null names one of the
+    dictionary's `entries`."""
+    var nulls = a.null_count > 0
+    for i in range(a.length):
+        if nulls and not bit_get(Span(a.validity), i):
+            continue
+        var at = dictionary_index(a, i)
+        if at < 0 or at >= entries:
+            raise Error(
+                "ipc: dictionary index ",
+                at,
+                " at row ",
+                i,
+                " of ",
+                a.name,
+                " is outside a dictionary of ",
+                entries,
+            )
 
 
 # ── writing the schema ─────────────────────────────────────────────────────
@@ -347,6 +446,8 @@ def _type_tag(t: ArrowType) raises -> UInt8:
             return _T_STRUCT
         case == AT_MAP:
             return _T_MAP
+        case == AT_RUN_END_ENCODED:
+            return _T_RUN_END_ENCODED
         case _:
             raise Error("ipc: cannot write type ", t)
 
@@ -393,8 +494,8 @@ def _write_type(mut b: FlatBufferBuilder, t: ArrowType) raises -> Int:
         b.add_i16(0, t.unit)
         b.add_offset(1, tz)
         return b.end_table()
-    # Null, Bool, Utf8, Binary, their large forms, List, Struct_ and Map
-    # (keysSorted = false) are all empty tables.
+    # Null, Bool, Utf8, Binary, their large forms, List, Struct_, Map
+    # (keysSorted = false) and RunEndEncoded are all empty tables.
     _ = _type_tag(t)
     b.start_table(0)
     return b.end_table()
@@ -411,10 +512,32 @@ def _write_key_value(
     return b.end_table()
 
 
-def _write_field(
-    mut b: FlatBufferBuilder, arena: ArrayArena, node: Int
-) raises -> Int:
-    """One `Field`, its children first, since a table can only point back."""
+def _dictionary_value(arena: ArrayArena, node: Int) raises -> Int:
+    """The node holding a dictionary array's values, checked."""
+    ref a = arena.nodes[node]
+    if a.type.index_width() == 0:
+        raise Error(
+            "ipc: dictionary array ", a.name, "'s index type is not an integer"
+        )
+    var v = a.children[0]
+    if arena.nodes[v].type.id == AT_DICTIONARY:
+        raise Error(
+            "ipc: dictionary array ",
+            a.name,
+            "'s values are dictionary-encoded too, which IPC cannot say",
+        )
+    return v
+
+
+def _collect_dictionaries(
+    arena: ArrayArena, node: Int, mut out: List[Int]
+) raises:
+    """Every dictionary array at or under `node`, parents first.
+
+    A dictionary's place in this order is its id in the stream, so the
+    schema and every batch must walk the same way: a field, then its
+    children, and for a dictionary field the children of its values.
+    """
     ref a = arena.nodes[node]
     var expect = _children_for(a.type.id)
     if expect >= 0 and len(a.children) != expect:
@@ -427,10 +550,67 @@ def _write_field(
             len(a.children),
             " children",
         )
+    if a.type.id == AT_DICTIONARY:
+        out.append(node)
+        for c in arena.nodes[_dictionary_value(arena, node)].children:
+            _collect_dictionaries(arena, c, out)
+    else:
+        for c in a.children:
+            _collect_dictionaries(arena, c, out)
+
+
+def _write_field_named(
+    mut b: FlatBufferBuilder,
+    arena: ArrayArena,
+    node: Int,
+    field_name: String,
+    mut next_id: Int,
+) raises -> Int:
+    """One `Field`, its children first, since a table can only point back.
+
+    A dictionary array is one field: its name and nullability, the type and
+    children of its values, and a `DictionaryEncoding` naming the indices.
+    `next_id` counts dictionaries in `_collect_dictionaries`' order.
+    """
+    ref a = arena.nodes[node]
+    var expect = _children_for(a.type.id)
+    if expect >= 0 and len(a.children) != expect:
+        raise Error(
+            "ipc: ",
+            a.type,
+            " array ",
+            a.name,
+            " has ",
+            len(a.children),
+            " children",
+        )
+    var typed = node
+    var encoding = 0
+    var dictionary_id = -1
+    if a.type.id == AT_DICTIONARY:
+        typed = _dictionary_value(arena, node)
+        dictionary_id = next_id
+        next_id += 1
     var children = List[Int]()
-    for c in a.children:
-        children.append(_write_field(b, arena, c))
+    for c in arena.nodes[typed].children:
+        var name = arena.nodes[c].name.copy()
+        if arena.nodes[typed].type.id == AT_RUN_END_ENCODED:
+            # The format names a run-end encoded field's two children.
+            name = String("run_ends" if len(children) == 0 else "values")
+        children.append(_write_field_named(b, arena, c, name, next_id))
     var children_vec = b.create_offset_vector(children)
+    if dictionary_id >= 0:
+        var index = _int_type(a.type.index_id)
+        b.start_table(2)  # Int { bitWidth, is_signed }
+        b.add_i32(0, index[0])
+        b.add_bool(1, index[1])
+        var index_type = b.end_table()
+        # DictionaryEncoding { id, indexType, isOrdered, dictionaryKind }
+        b.start_table(4)
+        b.add_i64(0, dictionary_id)
+        b.add_offset(1, index_type)
+        b.add_bool(2, a.type.ordered)
+        encoding = b.end_table()
 
     var metadata = List[Int]()
     if a.type.extension:
@@ -442,18 +622,25 @@ def _write_field(
     if len(metadata) > 0:
         metadata_vec = b.create_offset_vector(metadata)
 
-    var name = b.create_string(a.name)
-    var type = _write_type(b, a.type)
+    var name = b.create_string(field_name)
+    var type = _write_type(b, arena.nodes[typed].type)
     # Field { name, nullable, type_type, type, dictionary, children,
     #         custom_metadata }
     b.start_table(7)
     b.add_offset(0, name)
     b.add_bool(1, a.nullable)
-    b.add_u8(2, _type_tag(a.type))
+    b.add_u8(2, _type_tag(arena.nodes[typed].type))
     b.add_offset(3, type)
+    b.add_offset(4, encoding)
     b.add_offset(5, children_vec)
     b.add_offset(6, metadata_vec)
     return b.end_table()
+
+
+def _write_field(
+    mut b: FlatBufferBuilder, arena: ArrayArena, node: Int, mut next_id: Int
+) raises -> Int:
+    return _write_field_named(b, arena, node, arena.nodes[node].name, next_id)
 
 
 def _message(
@@ -473,8 +660,9 @@ def encode_schema_message(batch: RecordBatch) raises -> List[UInt8]:
     """The flatbuffer `Message` holding `batch`'s schema, unframed."""
     var b = FlatBufferBuilder()
     var fields = List[Int]()
+    var next_id = 0
     for r in batch.roots:
-        fields.append(_write_field(b, batch.arena, r))
+        fields.append(_write_field(b, batch.arena, r, next_id))
     var fields_vec = b.create_offset_vector(fields)
     b.start_table(4)  # Schema { endianness = Little, fields, ... }
     b.add_offset(1, fields_vec)
@@ -522,7 +710,7 @@ def _write_array(mut body: _Body, arena: ArrayArena, node: Int) raises:
     body.nodes.append(n)
     body.nodes.append(a.null_count)
 
-    if id != AT_NULL:
+    if id != AT_NULL and id != AT_RUN_END_ENCODED:
         if a.null_count > 0:
             if len(a.validity) == 0:
                 raise Error(
@@ -531,6 +719,19 @@ def _write_array(mut body: _Body, arena: ArrayArena, node: Int) raises:
             body.add(a.validity.unsafe_ptr(), len(a.validity), bitmap_bytes(n))
         else:
             body.add_empty()
+
+    if id == AT_DICTIONARY:
+        # The indices are the whole of it here: the values went ahead in a
+        # dictionary batch.
+        var need = n * a.type.index_width()
+        if len(a.values) < need:
+            raise Error(
+                "ipc: dictionary array ", a.name, " has fewer indices than rows"
+            )
+        body.add(a.values.unsafe_ptr(), need, need)
+        return
+    if id == AT_RUN_END_ENCODED:
+        _check_runs(arena, node)
 
     if _has_offsets(id):
         var large = _large_offsets(id)
@@ -613,10 +814,9 @@ def _compress_body[C: IpcCodecs](mut body: _Body, codec: Int) raises:
     body.buffers = spans^
 
 
-def _record_batch_message(
-    length: Int, body: _Body, codec: Int = -1
-) raises -> List[UInt8]:
-    var b = FlatBufferBuilder()
+def _record_batch_table(
+    mut b: FlatBufferBuilder, length: Int, body: _Body, codec: Int
+) raises -> Int:
     # `buffers` and `nodes` are vectors of structs, stored inline and back
     # to front.
     var nb = len(body.buffers) // 2
@@ -644,8 +844,28 @@ def _record_batch_message(
     b.add_offset(2, buffers_vec)
     if compression:
         b.add_offset(3, compression)
-    var rb = b.end_table()
+    return b.end_table()
+
+
+def _record_batch_message(
+    length: Int, body: _Body, codec: Int = -1
+) raises -> List[UInt8]:
+    var b = FlatBufferBuilder()
+    var rb = _record_batch_table(b, length, body, codec)
     return _message(b, _H_RECORD_BATCH, rb, len(body.bytes))
+
+
+def _dictionary_batch_message(
+    id: Int, length: Int, body: _Body, codec: Int
+) raises -> List[UInt8]:
+    var b = FlatBufferBuilder()
+    var rb = _record_batch_table(b, length, body, codec)
+    # DictionaryBatch { id, data, isDelta = false }
+    b.start_table(3)
+    b.add_i64(0, id)
+    b.add_offset(1, rb)
+    var db = b.end_table()
+    return _message(b, _H_DICTIONARY_BATCH, db, len(body.bytes))
 
 
 def _frame(mut out: List[UInt8], metadata: List[UInt8], body: List[UInt8]):
@@ -668,12 +888,15 @@ struct IpcWriter(Movable):
 
     var _out: List[UInt8]
     var _types: List[ArrowType]
+    var _dictionaries: List[List[UInt8]]
+    """The last dictionary batch sent for each dictionary id, framed."""
 
     def __init__(out self, schema: RecordBatch) raises:
         """Starts a stream with `schema`'s columns. Only the types and names
         are read; its rows are not written."""
         self._out = List[UInt8]()
         self._types = List[ArrowType]()
+        self._dictionaries = List[List[UInt8]]()
         for i in range(schema.num_columns()):
             self._types.append(schema.type(i))
         _frame(self._out, encode_schema_message(schema), List[UInt8]())
@@ -690,6 +913,7 @@ struct IpcWriter(Movable):
                 " columns, schema has ",
                 len(self._types),
             )
+        self._write_dictionaries[C](batch, codec)
         var body = _Body()
         for i in range(batch.num_columns()):
             var t = batch.type(i)
@@ -716,6 +940,33 @@ struct IpcWriter(Movable):
             _compress_body[C](body, codec)
         var metadata = _record_batch_message(batch.num_rows, body, codec)
         _frame(self._out, metadata, body.bytes)
+
+    def _write_dictionaries[
+        C: IpcCodecs
+    ](mut self, batch: RecordBatch, codec: Int) raises:
+        """Sends each dictionary `batch` uses that isn't the one last sent
+        under its id. Inner dictionaries go first: a reader needs them to
+        read the values of the one around them."""
+        var nodes = List[Int]()
+        for r in batch.roots:
+            _collect_dictionaries(batch.arena, r, nodes)
+        while len(self._dictionaries) < len(nodes):
+            self._dictionaries.append(List[UInt8]())
+        for id in range(len(nodes) - 1, -1, -1):
+            var value = batch.arena.nodes[nodes[id]].children[0]
+            var body = _Body()
+            _write_array(body, batch.arena, value)
+            if codec >= 0:
+                _compress_body[C](body, codec)
+            var metadata = _dictionary_batch_message(
+                id, batch.arena.nodes[value].length, body, codec
+            )
+            var framed = List[UInt8]()
+            _frame(framed, metadata, body.bytes)
+            if framed == self._dictionaries[id]:
+                continue
+            _append_raw(self._out, framed.unsafe_ptr(), len(framed))
+            self._dictionaries[id] = framed^
 
     def finish(deinit self) -> List[UInt8]:
         """The finished stream, end-of-stream marker included."""
@@ -744,6 +995,9 @@ struct _Field(Copyable, Movable):
     var type: ArrowType
     var field_id: Int32
     var children: List[Int]
+    var dictionary_id: Int
+    """For a dictionary field, the id its dictionary batches carry; its one
+    child is then the field its values are read as. -1 otherwise."""
 
     def __init__(
         out self, var name: String, nullable: Bool, var type: ArrowType
@@ -753,6 +1007,7 @@ struct _Field(Copyable, Movable):
         self.type = type^
         self.field_id = -1
         self.children = List[Int]()
+        self.dictionary_id = -1
 
 
 def _read_int(r: FlatReader, t: Int) raises -> ArrowType:
@@ -793,6 +1048,8 @@ def _read_type(r: FlatReader, tag: Int, t: Int) raises -> ArrowType:
             return at(AT_STRUCT)
         case == _T_MAP:
             return at(AT_MAP)
+        case == _T_RUN_END_ENCODED:
+            return at(AT_RUN_END_ENCODED)
         case _:
             pass
     if t == 0:
@@ -837,8 +1094,6 @@ def _type_name(tag: Int) -> String:
         return String("fixed-size list")
     if tag == 18:
         return String("duration")
-    if tag == 22:
-        return String("run-end encoded")
     if tag >= 23:
         return String("a view type")
     return String("type ", tag)
@@ -846,10 +1101,24 @@ def _type_name(tag: Int) -> String:
 
 def _read_field(r: FlatReader, t: Int, mut fields: List[_Field]) raises -> Int:
     """Reads one field and its children into `fields`, parent first."""
-    if r.get_ref(t, 4) != 0:
-        raise Error("ipc: dictionary-encoded fields are not supported")
     var type = _read_type(r, r.get_u8(t, 2), r.get_ref(t, 3))
+    var encoding = r.get_ref(t, 4)
+    var value = Optional[_Field](None)
+    var dictionary_id = -1
+    if encoding != 0:
+        # DictionaryEncoding { id, indexType, isOrdered, dictionaryKind }.
+        # The field's own type and children describe the values, so they
+        # become a field of their own under this one.
+        if r.get_i16(encoding, 3) != 0:
+            raise Error("ipc: only dense-array dictionaries are defined")
+        var index = at(AT_INT32)
+        if r.get_ref(encoding, 1) != 0:
+            index = _read_int(r, r.get_ref(encoding, 1))
+        dictionary_id = r.get_i64(encoding, 0)
+        value = Optional[_Field](_Field(String(), True, type^))
+        type = at_dictionary(index.id, r.get_bool(encoding, 2))
     var f = _Field(r.get_string(t, 0), r.get_bool(t, 1), type^)
+    f.dictionary_id = dictionary_id
     var metadata = r.get_ref(t, 6)
     for i in range(r.vector_len(metadata)):
         var kv = r.vector_table(metadata, i)
@@ -859,8 +1128,13 @@ def _read_field(r: FlatReader, t: Int, mut fields: List[_Field]) raises -> Int:
         elif key == _FIELD_ID:
             f.field_id = Int32(Int(r.get_string(kv, 1)))
     var index = len(fields)
-    var expect = _children_for(f.type.id)
     fields.append(f^)
+    var typed = index
+    if value:
+        typed = len(fields)
+        fields.append(value.take())
+        fields[index].children.append(typed)
+    var expect = _children_for(fields[typed].type.id)
     var children = r.get_ref(t, 5)
     var n = r.vector_len(children)
     if expect >= 0 and n != expect:
@@ -868,14 +1142,14 @@ def _read_field(r: FlatReader, t: Int, mut fields: List[_Field]) raises -> Int:
             "ipc: field ",
             fields[index].name,
             " of type ",
-            fields[index].type,
+            fields[typed].type,
             " has ",
             n,
             " children",
         )
     for i in range(n):
         var c = _read_field(r, r.vector_table(children, i), fields)
-        fields[index].children.append(c)
+        fields[typed].children.append(c)
     return index
 
 
@@ -985,6 +1259,7 @@ def _read_array(
     r: FlatReader,
     mut c: _Cursor,
     body: Span[UInt8, _],
+    dictionaries: Dict[Int, ArrayArena],
     mut arena: ArrayArena,
 ) raises -> Int:
     ref desc = fields[f]
@@ -1001,7 +1276,7 @@ def _read_array(
     var id = a.type.id
     var body_len = len(body)
 
-    if id != AT_NULL:
+    if id != AT_NULL and id != AT_RUN_END_ENCODED:
         var validity = _next_buffer(r, c, body_len)
         if a.null_count > 0:
             if validity[1] == 0:
@@ -1056,11 +1331,69 @@ def _read_array(
             "values",
         )
 
+    if id == AT_DICTIONARY:
+        a.values = _copy_bytes(
+            body,
+            _next_buffer(r, c, body_len),
+            n * a.type.index_width(),
+            "indices",
+        )
+        # The values are whatever dictionary this field last received; the
+        # batch takes a copy, so a later replacement does not change it.
+        if desc.dictionary_id not in dictionaries:
+            raise Error(
+                "ipc: ",
+                a.name,
+                " uses dictionary ",
+                desc.dictionary_id,
+                ", which the stream has not sent",
+            )
+        var values = dictionaries[desc.dictionary_id].copy()
+        _check_indices(a, values.nodes[0].length)
+        var index = arena.add(a^)
+        var vi = arena.graft(values, 0)
+        arena.nodes[index].children.append(vi)
+        return index
+
     var index = arena.add(a^)
     for child in desc.children:
-        var ci = _read_array(fields, child, r, c, body, arena)
+        var ci = _read_array(fields, child, r, c, body, dictionaries, arena)
         arena.nodes[index].children.append(ci)
+    if id == AT_RUN_END_ENCODED:
+        _check_runs(arena, index)
     return index
+
+
+def _read_columns[
+    C: IpcCodecs
+](
+    fields: List[_Field],
+    columns: List[Int],
+    r: FlatReader,
+    header: Int,
+    body: Span[UInt8, _],
+    dictionaries: Dict[Int, ArrayArena],
+    mut arena: ArrayArena,
+) raises -> List[Int]:
+    """The arrays of one `RecordBatch` table, one per field in `columns`,
+    its body decompressed with `C` if it says it is compressed."""
+    var c = _Cursor(r.get_ref(header, 1), r.get_ref(header, 2))
+    var out = List[Int]()
+    var compression = r.get_ref(header, 3)
+    if compression == 0:
+        for f in columns:
+            out.append(_read_array(fields, f, r, c, body, dictionaries, arena))
+        return out^
+    # BodyCompression { codec, method }; BUFFER (0) is the only method the
+    # format defines.
+    if r.get_u8(compression, 1) != 0:
+        raise Error("ipc: only per-buffer compression is defined")
+    var plain = _decompress_body[C](r, c, body, r.get_u8(compression, 0))
+    for f in columns:
+        out.append(
+            _read_array(fields, f, r, c, Span(plain), dictionaries, arena)
+        )
+    return out^
 
 
 def _empty_array(fields: List[_Field], root: Int, mut arena: ArrayArena) -> Int:
@@ -1114,6 +1447,7 @@ def read_ipc_stream[
     var roots = List[Int]()
     var have_schema = False
     var batches = List[RecordBatch]()
+    var dictionaries = Dict[Int, ArrayArena]()
     var pos = 0
     while True:
         if pos + 4 > len(data):
@@ -1155,32 +1489,33 @@ def read_ipc_stream[
         elif kind == _H_RECORD_BATCH:
             if not have_schema:
                 raise Error("ipc: a record batch comes before the schema")
-            var c = _Cursor(r.get_ref(header, 1), r.get_ref(header, 2))
             var batch = RecordBatch()
             batch.num_rows = r.get_i64(header, 0)
-            var compression = r.get_ref(header, 3)
-            if compression == 0:
-                for root in roots:
-                    batch.roots.append(
-                        _read_array(fields, root, r, c, body, batch.arena)
-                    )
-            else:
-                # BodyCompression { codec, method }; BUFFER (0) is the only
-                # method the format defines.
-                if r.get_u8(compression, 1) != 0:
-                    raise Error("ipc: only per-buffer compression is defined")
-                var plain = _decompress_body[C](
-                    r, c, body, r.get_u8(compression, 0)
-                )
-                for root in roots:
-                    batch.roots.append(
-                        _read_array(
-                            fields, root, r, c, Span(plain), batch.arena
-                        )
-                    )
+            batch.roots = _read_columns[C](
+                fields, roots, r, header, body, dictionaries, batch.arena
+            )
             batches.append(batch^)
         elif kind == _H_DICTIONARY_BATCH:
-            raise Error("ipc: dictionary batches are not supported")
+            if not have_schema:
+                raise Error("ipc: a dictionary batch comes before the schema")
+            # DictionaryBatch { id, data, isDelta }
+            var id = r.get_i64(header, 0)
+            if r.get_bool(header, 2):
+                raise Error("ipc: delta dictionaries are not supported")
+            var data = r.get_ref(header, 1)
+            if data == 0:
+                raise Error("ipc: a dictionary batch has no data")
+            var value = -1
+            for f in range(len(fields)):
+                if fields[f].dictionary_id == id:
+                    value = fields[f].children[0]
+            if value < 0:
+                raise Error("ipc: no field uses dictionary ", id)
+            var arena = ArrayArena()
+            _ = _read_columns[C](
+                fields, [value], r, data, body, dictionaries, arena
+            )
+            dictionaries[id] = arena^
         else:
             raise Error("ipc: message type ", kind, " is not supported")
     if not have_schema:

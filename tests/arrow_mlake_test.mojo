@@ -9,10 +9,16 @@ verify-c-import`, which needs Python and lives outside the unit tests.
 
 from build_arrays import (
     SAMPLE_ROWS,
+    add_dictionary,
+    add_encoded_struct,
     add_list,
     add_map,
     add_struct,
+    add_run_end_encoded,
     bool_array,
+    colours,
+    encoded_arena,
+    encoded_text,
     int64_array,
     null_array,
     put_i32,
@@ -59,6 +65,9 @@ from arrow_mlake import (
     AT_UINT64,
     AT_UTF8,
     AT_DATE32,
+    AT_DICTIONARY,
+    AT_RUN_END_ENCODED,
+    ARROW_FLAG_DICTIONARY_ORDERED,
     TU_MICRO,
     TU_MILLI,
     TU_NANO,
@@ -75,13 +84,17 @@ from arrow_mlake import (
     array_i64,
     array_str,
     at_decimal,
+    at_dictionary,
     at_fixed,
+    at_run_end_encoded,
     at_time,
     at_timestamp,
     bit_fill_valid,
     bit_get,
     bit_set,
     bitmap_bytes,
+    find_run,
+    run_end,
     ExportedArray,
     export_c,
     extension_name,
@@ -702,7 +715,6 @@ def test_import_names_the_formats_it_will_not_read() raises:
     var bad: List[String] = [
         String("+w:3"),  # fixed size list
         String("+ud:0,1"),  # dense union
-        String("+r"),  # run-end encoded
         String("vu"),  # string view
         String("tdm"),  # date64
         String("tDs"),  # duration
@@ -1369,6 +1381,285 @@ def test_stream_batches_outlive_the_stream() raises:
     _ = first^
     _ = second^
     src.free_stream_storage()
+
+
+# ── dictionary and run-end encoded arrays ──────────────────────────────────
+
+
+def test_encoded_types_say_what_they_are() raises:
+    var d = at_dictionary(AT_INT16, True)
+    assert_equal(d.format(), "s")  # the index type; C says the rest
+    assert_equal(String(d), "dictionary<indices=int16, ordered>")
+    assert_equal(d.index_width(), 2)
+    assert_equal(d.fixed_width(), 0)
+    assert_false(d.is_nested())
+    assert_equal(n_buffers_for_type(AT_DICTIONARY), 2)
+    var r = at_run_end_encoded()
+    assert_equal(r.format(), "+r")
+    assert_equal(String(r), "run_end_encoded")
+    assert_equal(r.fixed_width(), 0)
+    assert_equal(n_buffers_for_type(AT_RUN_END_ENCODED), 0)
+    assert_equal(parse_format("+r").id, AT_RUN_END_ENCODED)
+    assert_equal(ArrowType(AT_INT64).index_width(), 0)
+
+
+def test_encoded_arrays_read_row_by_row() raises:
+    var built = encoded_arena(7)
+    var d = encoded_text(built[0], built[1][0])
+    assert_equal(d[0], "red")
+    assert_equal(d[1], "green")
+    assert_equal(d[3], "null")
+    assert_equal(d[5], "blue")
+    # Runs of 1, 2, 3 and then the one row left; every third run is null.
+    ref r = built[0].nodes[built[1][2]]
+    ref ends = built[0].nodes[r.children[0]]
+    assert_equal(ends.length, 4)
+    assert_equal(run_end(ends, 0), 1)
+    assert_equal(run_end(ends, 2), 6)
+    assert_equal(run_end(ends, 3), 7)
+    assert_equal(find_run(ends, 0), 0)
+    assert_equal(find_run(ends, 2), 1)
+    assert_equal(find_run(ends, 6), 3)
+    var text = encoded_text(built[0], built[1][2])
+    assert_equal(text[0], "100")
+    assert_equal(text[2], "101")
+    assert_equal(text[3], "null")
+    assert_equal(text[6], "103")
+
+
+def test_encoded_layouts_round_trip() raises:
+    """Both layouts, two index and run-end widths, bare and under a struct."""
+    var built = encoded_arena(SAMPLE_ROWS)
+    for c in range(len(built[1])):
+        var root = built[1][c]
+        _round_trip(
+            built[0], root, String("encoded.", built[0].nodes[root].name)
+        )
+    assert_equal(len(built[1]), 5)
+
+
+def test_export_hangs_a_dictionary_off_its_own_pointer() raises:
+    """The values are the structs' `dictionary`, never a child."""
+    var arena = ArrayArena()
+    var root = add_dictionary(arena, String("d"), 6, AT_INT8, colours(), 0)
+    var e = export_c(arena, root)
+    assert_equal(_schema_format(e.schema), "c")
+    assert_equal(Int(word(e.schema, 4)), 0)  # n_children
+    assert_true(word(e.schema, 6) != 0)  # dictionary
+    assert_true((word(e.schema, 3) & ARROW_FLAG_DICTIONARY_ORDERED) != 0)
+    assert_equal(_schema_format(Int(word(e.schema, 6))), "u")
+    assert_equal(Int(word(e.array, 3)), 2)  # n_buffers
+    assert_equal(Int(word(e.array, 4)), 0)  # n_children
+    var values = Int(word(e.array, 7))
+    assert_true(values != 0)
+    assert_equal(Int(word(values, 0)), 3)  # the dictionary's own length
+    # Released with the root, like a child: its own release only marks it.
+    assert_true(word(values, 8) != 0)
+
+
+def test_export_names_a_run_end_encoded_arrays_children() raises:
+    """`run_ends` and `values`, whatever the arena called them."""
+    var arena = ArrayArena()
+    var root = add_run_end_encoded(arena, String("r"), 9, AT_INT32, False)
+    arena.nodes[arena.nodes[root].children[0]].name = String("ends")
+    arena.nodes[arena.nodes[root].children[1]].name = String("v")
+    var e = export_c(arena, root)
+    assert_equal(_schema_format(e.schema), "+r")
+    assert_equal(Int(word(e.array, 3)), 0)  # n_buffers
+    assert_equal(Int(word(e.array, 4)), 2)  # n_children
+    assert_equal(Int(word(e.array, 0)), 9)  # rows, not runs
+    var kids = Int(word(e.schema, 5))
+    assert_equal(_cstring(Int(word(Int(word(kids, 0)), 1))), "run_ends")
+    assert_equal(_cstring(Int(word(Int(word(kids, 1)), 1))), "values")
+    assert_equal(_schema_format(Int(word(kids, 0))), "i")
+    assert_equal(Int(word(child_array(e.array, 0), 0)), 4)  # runs
+
+
+def test_export_refuses_a_misshapen_encoded_array() raises:
+    var arena = ArrayArena()
+    var r = add_run_end_encoded(arena, String("r"), 9, AT_INT32, False)
+    arena.nodes[r].length = 12  # more rows than the runs cover
+    with assert_raises(contains="runs end at 9"):
+        _ = export_c(arena, r)
+    var d = add_dictionary(arena, String("d"), 6, AT_INT32, colours(), 0)
+    arena.nodes[d].children = List[Int]()
+    with assert_raises(contains="needs one child"):
+        _ = export_c(arena, d)
+    var f = add_dictionary(arena, String("f"), 6, AT_INT32, colours(), 0)
+    arena.nodes[f].type.index_id = AT_UTF8
+    with assert_raises(contains="not an integer"):
+        _ = export_c(arena, f)
+
+
+def test_import_slices_a_dictionarys_indices_not_its_values() raises:
+    var rows = 12
+    var arena = ArrayArena()
+    var root = add_dictionary(arena, String("d"), rows, AT_INT32, colours(), 5)
+    var want = encoded_text(arena, root)
+    for skip in [1, 4, 9]:
+        var pair = exported_pair(arena, root)
+        set_word(pair[0], 2, Int64(skip))  # offset
+        set_word(pair[0], 0, Int64(rows - skip))  # length
+        set_word(pair[0], 1, -1)  # null_count: "not computed"
+        var owned = ImportedArray(pair[0], pair[1])
+        var back = ArrayArena()
+        var got = import_c(back, pair[0], pair[1])
+        owned.release()
+        assert_equal(back.nodes[got].length, rows - skip)
+        assert_equal(back.nodes[back.nodes[got].children[0]].length, 3)
+        var have = encoded_text(back, got)
+        for i in range(rows - skip):
+            assert_equal(have[i], want[i + skip], String("row ", i))
+
+
+def test_import_cuts_a_sliced_run_end_encoded_array_to_its_window() raises:
+    """A producer slices one by `offset` and `length` alone and leaves every
+    run in place; the import keeps the runs the window touches and rebases
+    their ends, so the result starts at row 0 like any other array."""
+    var rows = 15  # runs end at 1, 3, 6, 10, 15
+    var arena = ArrayArena()
+    var root = add_run_end_encoded(arena, String("r"), rows, AT_INT16, True)
+    var want = encoded_text(arena, root)
+    var windows: List[Tuple[Int, Int]] = [
+        (0, 15),
+        (0, 6),
+        (1, 5),
+        (2, 1),
+        (3, 12),
+        (7, 2),
+        (14, 1),
+        (5, 0),
+    ]
+    for w in windows:
+        var pair = exported_pair(arena, root)
+        set_word(pair[0], 2, Int64(w[0]))
+        set_word(pair[0], 0, Int64(w[1]))
+        var owned = ImportedArray(pair[0], pair[1])
+        var back = ArrayArena()
+        var got = import_c(back, pair[0], pair[1])
+        owned.release()
+        var label = String("window ", w[0], "+", w[1])
+        assert_equal(back.nodes[got].length, w[1], label)
+        ref ends = back.nodes[back.nodes[got].children[0]]
+        ref values = back.nodes[back.nodes[got].children[1]]
+        assert_equal(ends.length, values.length, label)
+        if w[1]:
+            assert_equal(run_end(ends, ends.length - 1), w[1], label)
+        else:
+            assert_equal(ends.length, 0, label)
+        var have = encoded_text(back, got)
+        for i in range(w[1]):
+            assert_equal(have[i], want[w[0] + i], label)
+        assert_preorder(back, got, label)
+    # The middle window, spelled out: rows 7 and 8 are both in the run that
+    # ends at 10, so one run of two rows is left.
+    var pair = exported_pair(arena, root)
+    set_word(pair[0], 2, 7)
+    set_word(pair[0], 0, 2)
+    var owned = ImportedArray(pair[0], pair[1])
+    var back = ArrayArena()
+    var got = import_c(back, pair[0], pair[1])
+    owned.release()
+    assert_equal(back.nodes[back.nodes[got].children[0]].length, 1)
+    assert_equal(run_end(back.nodes[back.nodes[got].children[0]], 0), 2)
+
+
+def test_a_struct_slices_the_encoded_arrays_under_it() raises:
+    var rows = 10
+    var arena = ArrayArena()
+    var root = add_encoded_struct(arena, String("st"), rows)
+    var want_d = encoded_text(arena, arena.nodes[root].children[0])
+    var want_r = encoded_text(arena, arena.nodes[root].children[1])
+    var pair = exported_pair(arena, root)
+    set_word(pair[0], 2, 4)
+    set_word(pair[0], 0, 5)
+    var owned = ImportedArray(pair[0], pair[1])
+    var back = ArrayArena()
+    var got = import_c(back, pair[0], pair[1])
+    owned.release()
+    var have_d = encoded_text(back, back.nodes[got].children[0])
+    var have_r = encoded_text(back, back.nodes[got].children[1])
+    assert_equal(len(have_d), 5)
+    assert_equal(len(have_r), 5)
+    for i in range(5):
+        assert_equal(have_d[i], want_d[4 + i])
+        assert_equal(have_r[i], want_r[4 + i])
+
+
+def test_an_owning_import_borrows_encoded_buffers() raises:
+    """Indices, run ends and both kinds of values stay the producer's."""
+    var built = encoded_arena(SAMPLE_ROWS)
+    for c in [0, 2]:
+        var want = encoded_text(built[0], built[1][c])
+        var pair = CountedPair(built[0], built[1][c])
+        var batch = ImportedArray(pair.array, pair.schema).into_batch()
+        assert_equal(pair.releases(), 0)
+        ref a = batch.arena.nodes[batch.roots[0]]
+        if a.type.id == AT_DICTIONARY:
+            assert_true(is_borrowed(a.values))
+            assert_true(is_borrowed(batch.arena.nodes[a.children[0]].values))
+        else:
+            assert_true(is_borrowed(batch.arena.nodes[a.children[0]].values))
+            assert_true(is_borrowed(batch.arena.nodes[a.children[1]].values))
+        var have = encoded_text(batch.arena, batch.roots[0])
+        for i in range(SAMPLE_ROWS):
+            assert_equal(have[i], want[i])
+        _ = batch^
+        assert_equal(pair.releases(), 1)
+
+
+def test_import_rejects_an_index_outside_the_dictionary() raises:
+    """Checked on the way in: the first consumer to follow one would read
+    past the dictionary's buffers. A null row's index is not followed."""
+    var arena = ArrayArena()
+    var ok = add_dictionary(arena, String("d"), 8, AT_INT32, colours(), 4)
+    var pair = exported_pair(arena, ok)
+    var owned = ImportedArray(pair[0], pair[1])
+    var back = ArrayArena()
+    _ = import_c(back, pair[0], pair[1])  # the null rows hold index 99
+    var indices = Pointer[Int32, MutUntrackedOrigin](
+        unsafe_from_address=buffer_address(pair[0], 1)
+    )
+    indices[unsafe_offset=2] = 3
+    with assert_raises(contains="index 3 at row 2 is outside a dictionary"):
+        _ = import_c(back, pair[0], pair[1])
+    indices[unsafe_offset=2] = -1
+    with assert_raises(contains="index -1 at row 2"):
+        _ = import_c(back, pair[0], pair[1])
+    owned.release()
+
+
+def test_import_rejects_a_dictionary_only_one_struct_has() raises:
+    var arena = ArrayArena()
+    var root = add_dictionary(arena, String("d"), 8, AT_INT32, colours(), 0)
+    var pair = exported_pair(arena, root)
+    var owned = ImportedArray(pair[0], pair[1])
+    var kept = word(pair[1], 6)
+    set_word(pair[1], 6, 0)
+    var back = ArrayArena()
+    with assert_raises(contains="disagree on having a dictionary"):
+        _ = import_c(back, pair[0], pair[1])
+    set_word(pair[1], 6, kept)
+    owned.release()
+
+
+def test_import_rejects_runs_that_do_not_cover_the_rows() raises:
+    var arena = ArrayArena()
+    var root = add_run_end_encoded(arena, String("r"), 10, AT_INT32, False)
+    var pair = exported_pair(arena, root)
+    var owned = ImportedArray(pair[0], pair[1])
+    var back = ArrayArena()
+    set_word(pair[0], 0, 11)  # one row more than the runs hold
+    with assert_raises(contains="runs end before its rows do"):
+        _ = import_c(back, pair[0], pair[1])
+    set_word(pair[0], 0, 10)
+    var ends = Pointer[Int32, MutUntrackedOrigin](
+        unsafe_from_address=buffer_address(child_array(pair[0], 0), 1)
+    )
+    ends[unsafe_offset=1] = 1  # 1, 1, 6, 10: a run of no rows
+    with assert_raises(contains="not strictly increasing"):
+        _ = import_c(back, pair[0], pair[1])
+    owned.release()
 
 
 def main() raises:

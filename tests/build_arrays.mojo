@@ -18,12 +18,17 @@ from arrow_mlake import (
     AT_BINARY,
     AT_BOOL,
     AT_DATE32,
+    AT_DICTIONARY,
+    AT_INT8,
+    AT_INT16,
+    AT_INT32,
     AT_INT64,
     AT_LARGE_LIST,
     AT_LARGE_UTF8,
     AT_LIST,
     AT_MAP,
     AT_NULL,
+    AT_RUN_END_ENCODED,
     AT_STRUCT,
     AT_UTF8,
     AT_FLOAT64,
@@ -32,9 +37,15 @@ from arrow_mlake import (
     ArrayData,
     ArrowType,
     at_decimal,
+    at_dictionary,
     at_fixed,
+    at_run_end_encoded,
     at_timestamp,
+    bit_get,
     bit_set,
+    dictionary_index,
+    find_run,
+    load_i64,
     store_u64,
 )
 
@@ -299,3 +310,160 @@ def sample_arena() raises -> Tuple[ArrayArena, List[Int]]:
     roots.append(add_struct(arena, String("st"), SAMPLE_ROWS))
     roots.append(add_map(arena, String("m"), SAMPLE_ROWS))
     return (arena^, roots^)
+
+
+# ── dictionary and run-end encoded arrays ──────────────────────────────────
+
+
+def strings_array(var name: String, words: List[String]) raises -> ArrayData:
+    """`utf8` holding `words`, none null."""
+    var a = ArrayData(ArrowType(AT_UTF8), name^)
+    a.length = len(words)
+    a.offsets.append(0)
+    for w in words:
+        a.values.extend(w.as_bytes())
+        a.offsets.append(Int32(len(a.values)))
+    return a^
+
+
+def _put_int(mut buf: List[UInt8], v: Int, width: Int):
+    for k in range(width):
+        buf.append(UInt8((v >> (8 * k)) & 0xFF))
+
+
+def add_dictionary(
+    mut arena: ArrayArena,
+    var name: String,
+    rows: Int,
+    index_id: Int,
+    words: List[String],
+    every: Int,
+) raises -> Int:
+    """`dictionary<index_id, utf8>`: row `i` is `words[i % len(words)]`, every
+    `every`-th row null. A null row's index is past the dictionary, which is
+    allowed and which a reader must therefore not follow."""
+    var me = arena.add(ArrayData())
+    var values = arena.add(strings_array(String(), words))
+    var a = ArrayData(at_dictionary(index_id, index_id == AT_INT8), name^)
+    a.length = rows
+    a.children = [values]
+    for i in range(rows):
+        var null = _null_at(i, every)
+        _put_int(a.values, 99 if null else i % len(words), a.type.index_width())
+        if null:
+            a.null_count += 1
+        if every > 0:
+            bit_set(a.validity, i, not null)
+    swap(arena.nodes[me], a)
+    return me
+
+
+def add_run_end_encoded(
+    mut arena: ArrayArena, var name: String, rows: Int, ends_id: Int, text: Bool
+) raises -> Int:
+    """Run-end encoded `int64` (or `utf8`): runs of 1, 2, 3, … rows until
+    `rows` are covered, the last run cut short. Every third `int64` run is
+    null, which is the only place a run-end encoded array keeps a null."""
+    var me = arena.add(ArrayData())
+    var ends = ArrayData(ArrowType(ends_id), String("run_ends"))
+    ends.nullable = False
+    var at = 0
+    var step = 1
+    while at < rows:
+        at = min(at + step, rows)
+        step += 1
+        _put_int(ends.values, at, ends.type.fixed_width())
+        ends.length += 1
+    var runs = ends.length
+    var ei = arena.add(ends^)
+    var vi: Int
+    if text:
+        var words = List[String]()
+        for k in range(runs):
+            words.append(String("run-", k))
+        vi = arena.add(strings_array(String("values"), words))
+    else:
+        vi = arena.add(int64_array(String("values"), runs, 100, 3))
+    var a = ArrayData(at_run_end_encoded(), name^)
+    a.length = rows
+    a.children = [ei, vi]
+    swap(arena.nodes[me], a)
+    return me
+
+
+def add_encoded_struct(
+    mut arena: ArrayArena, var name: String, rows: Int
+) raises -> Int:
+    """`struct<d: dictionary, r: run-end encoded>`: both under a parent whose
+    window they have to follow."""
+    var me = arena.add(ArrayData())
+    var words: List[String] = [String("x"), String("y")]
+    var d = add_dictionary(arena, String("d"), rows, AT_INT16, words, 0)
+    var r = add_run_end_encoded(arena, String("r"), rows, AT_INT32, False)
+    var a = ArrayData(ArrowType(AT_STRUCT), name^)
+    a.length = rows
+    a.children = [d, r]
+    swap(arena.nodes[me], a)
+    return me
+
+
+def colours() -> List[String]:
+    return [String("red"), String("green"), String("blue")]
+
+
+def encoded_arena(rows: Int) raises -> Tuple[ArrayArena, List[Int]]:
+    """Five columns of `rows` rows: the two encoded layouts, each with a
+    second index or run-end width, and both inside a struct. Laid out in
+    pre-order, so an import of any of them is the same arena."""
+    var arena = ArrayArena()
+    var roots = List[Int]()
+    roots.append(
+        add_dictionary(arena, String("d32"), rows, AT_INT32, colours(), 4)
+    )
+    roots.append(
+        add_dictionary(arena, String("d8"), rows, AT_INT8, colours(), 0)
+    )
+    roots.append(
+        add_run_end_encoded(arena, String("r32"), rows, AT_INT32, False)
+    )
+    roots.append(
+        add_run_end_encoded(arena, String("r16"), rows, AT_INT16, True)
+    )
+    roots.append(add_encoded_struct(arena, String("st"), rows))
+    return (arena^, roots^)
+
+
+def _text_at(a: ArrayData, i: Int) -> String:
+    """Element `i` of an `int64` or `utf8` array as text; `null` if null."""
+    if a.null_count > 0 and not bit_get(Span(a.validity), i):
+        return String("null")
+    if a.type.id == AT_INT64:
+        return String(load_i64(Span(a.values), i))
+    var lo = Int(a.offsets[i])
+    var hi = Int(a.offsets[i + 1])
+    return String(StringSpan(unsafe_from_utf8=Span(a.values)[lo:hi]))
+
+
+def encoded_text(arena: ArrayArena, node: Int) raises -> List[String]:
+    """A dictionary or run-end encoded array decoded row by row, as text.
+
+    This is what a slice or a round trip has to preserve: not the indices or
+    the run ends, which a correct import may rewrite, but the rows.
+    """
+    ref a = arena.nodes[node]
+    var out = List[String]()
+    if a.type.id == AT_DICTIONARY:
+        ref values = arena.nodes[a.children[0]]
+        for i in range(a.length):
+            if a.null_count > 0 and not bit_get(Span(a.validity), i):
+                out.append(String("null"))
+            else:
+                out.append(_text_at(values, dictionary_index(a, i)))
+    elif a.type.id == AT_RUN_END_ENCODED:
+        ref ends = arena.nodes[a.children[0]]
+        ref values = arena.nodes[a.children[1]]
+        for i in range(a.length):
+            out.append(_text_at(values, find_run(ends, i)))
+    else:
+        raise Error("encoded_text: ", a.type, " is not an encoded array")
+    return out^
