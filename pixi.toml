@@ -1,6 +1,6 @@
 [workspace]
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
-channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+channels = ["https://conda.modular.com/max", "conda-forge"]
 name = "arrow-mlake.mojo"
 version = "0.5.0"
 description = "The Apache Arrow memory layout, the C Data Interface and IPC streams, in pure Mojo — a stopgap until marrow builds on Mojo 1.x."
@@ -67,18 +67,18 @@ name = "arrow_mlake"
 extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
-mojo-compiler = "==1.3.0.dev2026120205"
+mojo-compiler = "==1.3.0"
 # The export block is a `Bump` over a `Region` now. Declared here as well as on
 # the include path, because a consumer taking the built package needs the
 # tin's .mojoc on its own import path.
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "cbf7f6ab22f8882c210e9f66c04154d74f9257b7" }
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "52e5b1090fafda35acb53a61966bc95a8c8c213a" }
 
 [package.build-dependencies]
-mojo-compiler = "==1.3.0.dev2026120205"
+mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
-mojo-compiler = "==1.3.0.dev2026120205"
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "cbf7f6ab22f8882c210e9f66c04154d74f9257b7" }
+mojo-compiler = "==1.3.0"
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "52e5b1090fafda35acb53a61966bc95a8c8c213a" }
 
 [target.osx-arm64.activation.env]
 SHLIB_EXT = ".dylib"
@@ -90,12 +90,12 @@ SHLIB_EXT = ".so"
 SHLIB_EXT = ".so"
 
 # One toolchain: the tin, its tests and every consumer use the same Mojo
-# nightly. A precompiled Mojo package (.mojoc) loads only in the compiler
+# release. A precompiled Mojo package (.mojoc) loads only in the compiler
 # version that built it, so the pin is exact here and in [package] above, and
 # it moves across all magmalake tins together.
 [dependencies]
-mojo-compiler = "==1.3.0.dev2026120205"
+mojo-compiler = "==1.3.0"
 # Added by `pixi shelf add lint-mojo`: the linter comes from GitHub as a pixi
 # source dependency pinned at the revision mojoshelf published, and builds
 # the `mojolint` executable into every environment next to mojo-lsp-server.
-lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "13fa52fc3a17d0e89939e6fad1dce577c876a5a6" }
+lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "2028ef015fef8443c0ff4e23552b5eb4cb52eab1" }
