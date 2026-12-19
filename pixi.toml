@@ -2,7 +2,7 @@
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 channels = ["https://conda.modular.com/max", "conda-forge"]
 name = "arrow-mlake.mojo"
-version = "0.5.0"
+version = "0.5.1"
 description = "The Apache Arrow memory layout, the C Data Interface and IPC streams, in pure Mojo — a stopgap until marrow builds on Mojo 1.x."
 preview = ["pixi-build"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
@@ -56,7 +56,7 @@ verify-ipc = { cmd = "bash tools/verify_ipc.sh", depends-on = ["ipc-roundtrip"] 
 # `from arrow_mlake import …`.
 [package]
 name = "arrow-mlake-mojo"
-version = "0.5.0"
+version = "0.5.1"
 
 [package.build]
 backend = { name = "pixi-build-mojo", version = "0.*" }
@@ -71,14 +71,14 @@ mojo-compiler = "==1.3.0"
 # The export block is a `Bump` over a `Region` now. Declared here as well as on
 # the include path, because a consumer taking the built package needs the
 # tin's .mojoc on its own import path.
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "52e5b1090fafda35acb53a61966bc95a8c8c213a" }
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "09a07f63bba691ab5ab747dd8b846b437ce33809" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "52e5b1090fafda35acb53a61966bc95a8c8c213a" }
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "09a07f63bba691ab5ab747dd8b846b437ce33809" }
 
 [target.osx-arm64.activation.env]
 SHLIB_EXT = ".dylib"
@@ -98,4 +98,4 @@ mojo-compiler = "==1.3.0"
 # Added by `pixi shelf add lint-mojo`: the linter comes from GitHub as a pixi
 # source dependency pinned at the revision mojoshelf published, and builds
 # the `mojolint` executable into every environment next to mojo-lsp-server.
-lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "2028ef015fef8443c0ff4e23552b5eb4cb52eab1" }
+lint-mojo = { git = "https://github.com/magmalake/lint.mojo.git", rev = "bf35f14774d6e2c71bf74ecb6a7896dad708a24a" }
