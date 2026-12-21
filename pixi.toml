@@ -74,14 +74,14 @@ mojo-compiler = "==1.3.0"
 # The export block is a `Bump` over a `Region` now. Declared here as well as on
 # the include path, because a consumer taking the built package needs the
 # tin's .mojoc on its own import path.
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "09a07f63bba691ab5ab747dd8b846b437ce33809" }
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "b4aeadca46d6874751c1848dce38a1971d00a5af" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
-memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "09a07f63bba691ab5ab747dd8b846b437ce33809" }
+memory-region-mojo = { git = "https://github.com/magmalake/memory-region.mojo", rev = "b4aeadca46d6874751c1848dce38a1971d00a5af" }
 
 [target.osx-arm64.activation.env]
 SHLIB_EXT = ".dylib"
