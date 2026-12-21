@@ -59,11 +59,14 @@ name = "arrow-mlake-mojo"
 version = "0.5.1"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = "0.*" }
+backend = { name = "pixi-build-mojo", version = "0.3.*" }
 
 [package.build.config.pkg]
 path = "src/arrow_mlake"
 name = "arrow_mlake"
+# pixi-build-mojo 0.3 ships a library as source by default; keep the
+# precompiled package (.mojoc) that consumers have always installed.
+format = "precompiled"
 extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
