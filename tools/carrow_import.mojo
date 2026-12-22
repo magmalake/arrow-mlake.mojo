@@ -27,7 +27,7 @@ from arrow_mlake import (
 
 
 def _write_out(
-    text: StringSpan, buf: Pointer[UInt8, MutUntrackedOrigin], buflen: Int
+    text: StringSpan, buf: Pointer[UInt8, MutUnsafeUntrackedOrigin], buflen: Int
 ):
     """Copy `text` into the caller's buffer, NUL-terminated and truncated."""
     var b = text.as_bytes()
@@ -41,7 +41,7 @@ def _write_out(
 def am_import_describe(
     array: Int,
     schema: Int,
-    buf: Pointer[UInt8, MutUntrackedOrigin],
+    buf: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     buflen: Int,
 ) abi("C") -> Int32:
     """Import one array and report what we made of it.
@@ -85,8 +85,8 @@ def am_import_describe(
 def am_import_roundtrip(
     array: Int,
     schema: Int,
-    array_out: Pointer[UInt8, MutUntrackedOrigin],
-    schema_out: Pointer[UInt8, MutUntrackedOrigin],
+    array_out: Pointer[UInt8, MutUnsafeUntrackedOrigin],
+    schema_out: Pointer[UInt8, MutUnsafeUntrackedOrigin],
 ) abi("C") -> Int32:
     """Import one array and export it straight back.
 
@@ -101,8 +101,12 @@ def am_import_roundtrip(
         var root = ImportedArray(array, schema).into_arena(arena)
         var e = export_c(arena, root)
         var raw = e.into_raw()
-        var a = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=raw[0])
-        var s = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=raw[1])
+        var a = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=raw[0]
+        )
+        var s = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=raw[1]
+        )
         for i in range(80):
             array_out[unsafe_offset=i] = a[unsafe_offset=i]
         for i in range(72):
@@ -115,7 +119,7 @@ def am_import_roundtrip(
 @export("am_stream_describe")
 def am_stream_describe(
     stream: Int,
-    buf: Pointer[UInt8, MutUntrackedOrigin],
+    buf: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     buflen: Int,
 ) abi("C") -> Int32:
     """Drain an `ArrowArrayStream` and report what came out of it.

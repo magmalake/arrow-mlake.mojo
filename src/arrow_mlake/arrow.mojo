@@ -432,16 +432,16 @@ struct ForeignBuffers(Movable):
     def __deinit__(deinit self):
         if self.array == 0:
             return
-        var rel = Pointer[Int, MutUntrackedOrigin](
+        var rel = Pointer[Int, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.array + 64
         )
         if rel[] != 0:
-            var slot = Pointer[_ReleaseFn, MutUntrackedOrigin](
+            var slot = Pointer[_ReleaseFn, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.array + 64
             )
             slot[](self.array)
         if self.free_storage:
-            Pointer[UInt64, MutUntrackedOrigin](
+            Pointer[UInt64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.array
             ).unsafe_free()
 
@@ -464,8 +464,8 @@ def _list_layout[T: Copyable]() -> Tuple[Int, Int]:
                 reflect[L].field_offset[name="_len"](),
             )
         elif names[i] == "_storage":
-            comptime S = reflect[L].field["_storage"].T
-            comptime A = reflect[S].field["_alloc"].T
+            comptime S = reflect[L].Field["_storage"].T
+            comptime A = reflect[S].Field["_alloc"].T
             return (
                 reflect[L].field_offset[name="_storage"]()
                 + reflect[S].field_offset[name="_alloc"]()
@@ -497,16 +497,16 @@ def borrowed_list[T: Copyable](addr: Int, count: Int) -> List[T]:
     comptime at = _list_layout[T]()
     comptime if at[0] < 0:
         out.reserve(count)
-        var src = Pointer[T, ImmUntrackedOrigin](unsafe_from_address=addr)
+        var src = Pointer[T, ImmUnsafeUntrackedOrigin](unsafe_from_address=addr)
         for i in range(count):
             out.append(src[unsafe_offset=i].copy())
         return out^
     else:
         var base = Int(Pointer(to=out))
-        Pointer[Int, MutUntrackedOrigin](
+        Pointer[Int, MutUnsafeUntrackedOrigin](
             unsafe_from_address=base + at[0]
         )[] = addr
-        Pointer[Int, MutUntrackedOrigin](
+        Pointer[Int, MutUnsafeUntrackedOrigin](
             unsafe_from_address=base + at[1]
         )[] = count
         if (

@@ -123,7 +123,7 @@ from std.testing import (
 
 
 def _cstring(addr: Int) -> String:
-    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmUnsafeUntrackedOrigin](unsafe_from_address=addr)
     return String(unsafe_from_utf8_ptr=p)
 
 
@@ -324,7 +324,7 @@ def test_export_lays_out_a_primitive_column() raises:
     assert_true(word(e.array, 8) != 0)  # a release callback
     var bufs = Int(word(e.array, 5))
     assert_true(word(bufs, 0) != 0, "nulls, so a validity buffer")
-    var values = Pointer[Int64, ImmUntrackedOrigin](
+    var values = Pointer[Int64, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(word(bufs, 1))
     )
     assert_equal(values[unsafe_offset=0], -5)
@@ -463,7 +463,9 @@ def test_the_round_trip_check_catches_a_corrupted_buffer() raises:
     # One byte of the int64 values buffer.
     var pair = exported_pair(arena, ints)
     var values = buffer_address(pair[0], 1)
-    var vp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=values)
+    var vp = Pointer[UInt8, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=values
+    )
     vp[unsafe_offset=9] ^= 0x40
     var owned = ImportedArray(pair[0], pair[1])
     var back = ArrayArena()
@@ -475,7 +477,9 @@ def test_the_round_trip_check_catches_a_corrupted_buffer() raises:
     # One validity bit of the same column.
     var pair2 = exported_pair(arena, ints)
     var validity = buffer_address(pair2[0], 0)
-    var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=validity)
+    var bp = Pointer[UInt8, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=validity
+    )
     bp[unsafe_offset=0] ^= 0x01
     var owned2 = ImportedArray(pair2[0], pair2[1])
     var back2 = ArrayArena()
@@ -487,7 +491,7 @@ def test_the_round_trip_check_catches_a_corrupted_buffer() raises:
     # One offset of the utf8 column, which moves a string boundary.
     var pair3 = exported_pair(arena, strs)
     var offs = buffer_address(pair3[0], 1)
-    var op = Pointer[Int32, MutUntrackedOrigin](unsafe_from_address=offs)
+    var op = Pointer[Int32, MutUnsafeUntrackedOrigin](unsafe_from_address=offs)
     op[unsafe_offset=2] += 1
     var owned3 = ImportedArray(pair3[0], pair3[1])
     var back3 = ArrayArena()
@@ -1617,7 +1621,7 @@ def test_import_rejects_an_index_outside_the_dictionary() raises:
     var owned = ImportedArray(pair[0], pair[1])
     var back = ArrayArena()
     _ = import_c(back, pair[0], pair[1])  # the null rows hold index 99
-    var indices = Pointer[Int32, MutUntrackedOrigin](
+    var indices = Pointer[Int32, MutUnsafeUntrackedOrigin](
         unsafe_from_address=buffer_address(pair[0], 1)
     )
     indices[unsafe_offset=2] = 3
@@ -1653,7 +1657,7 @@ def test_import_rejects_runs_that_do_not_cover_the_rows() raises:
     with assert_raises(contains="runs end before its rows do"):
         _ = import_c(back, pair[0], pair[1])
     set_word(pair[0], 0, 10)
-    var ends = Pointer[Int32, MutUntrackedOrigin](
+    var ends = Pointer[Int32, MutUnsafeUntrackedOrigin](
         unsafe_from_address=buffer_address(child_array(pair[0], 0), 1)
     )
     ends[unsafe_offset=1] = 1  # 1, 1, 6, 10: a run of no rows
