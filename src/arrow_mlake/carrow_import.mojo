@@ -143,12 +143,16 @@ comptime _MAX_METADATA_LEN = 1 << 24
 # ── reading the C structs ──────────────────────────────────────────────────
 
 
-def _c_array(addr: Int) -> Pointer[CArrowArray, MutUntrackedOrigin]:
-    return Pointer[CArrowArray, MutUntrackedOrigin](unsafe_from_address=addr)
+def _c_array(addr: Int) -> Pointer[CArrowArray, MutUnsafeUntrackedOrigin]:
+    return Pointer[CArrowArray, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=addr
+    )
 
 
-def _c_schema(addr: Int) -> Pointer[CArrowSchema, MutUntrackedOrigin]:
-    return Pointer[CArrowSchema, MutUntrackedOrigin](unsafe_from_address=addr)
+def _c_schema(addr: Int) -> Pointer[CArrowSchema, MutUnsafeUntrackedOrigin]:
+    return Pointer[CArrowSchema, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=addr
+    )
 
 
 def _cstring(addr: Int) -> String:
@@ -156,14 +160,14 @@ def _cstring(addr: Int) -> String:
     if addr == 0:
         return String()
     return String(
-        unsafe_from_utf8_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_utf8_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=addr
         )
     )
 
 
-def _u8(addr: Int) -> Pointer[UInt8, ImmUntrackedOrigin]:
-    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
+def _u8(addr: Int) -> Pointer[UInt8, ImmUnsafeUntrackedOrigin]:
+    return Pointer[UInt8, ImmUnsafeUntrackedOrigin](unsafe_from_address=addr)
 
 
 def release_c_array(addr: Int):
@@ -179,7 +183,7 @@ def release_c_array(addr: Int):
     var p = _c_array(addr)
     if p[].release == 0:
         return
-    var slot = Pointer[ArrayReleaseFn, MutUntrackedOrigin](
+    var slot = Pointer[ArrayReleaseFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=addr + 64
     )
     slot[](p)
@@ -192,7 +196,7 @@ def release_c_schema(addr: Int):
     var p = _c_schema(addr)
     if p[].release == 0:
         return
-    var slot = Pointer[SchemaReleaseFn, MutUntrackedOrigin](
+    var slot = Pointer[SchemaReleaseFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=addr + 56
     )
     slot[](p)
@@ -402,7 +406,7 @@ def n_children_for_type(id: Int) -> Int:
 # ── metadata ───────────────────────────────────────────────────────────────
 
 
-def _read_i32(p: Pointer[UInt8, ImmUntrackedOrigin], at: Int) -> Int:
+def _read_i32(p: Pointer[UInt8, ImmUnsafeUntrackedOrigin], at: Int) -> Int:
     var u = UInt32(0)
     for k in range(4):
         u |= UInt32(p[unsafe_offset=at + k]) << UInt32(8 * k)
@@ -591,14 +595,14 @@ def _offset_at(buf: Int, i: Int, wide: Bool) -> Int:
     # interface promises alignment.
     if wide:
         return Int(
-            Pointer[Int64, ImmUntrackedOrigin](
+            Pointer[Int64, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=buf
             ).unsafe_load[alignment=1](i)
         )
     return Int(
-        Pointer[Int32, ImmUntrackedOrigin](unsafe_from_address=buf).unsafe_load[
-            alignment=1
-        ](i)
+        Pointer[Int32, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=buf
+        ).unsafe_load[alignment=1](i)
     )
 
 
@@ -1124,18 +1128,18 @@ struct CArrowArrayStream(Copyable, Movable):
 
 
 comptime StreamGetSchemaFn = def(
-    Pointer[CArrowArrayStream, MutUntrackedOrigin],
-    Pointer[CArrowSchema, MutUntrackedOrigin],
+    Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin],
+    Pointer[CArrowSchema, MutUnsafeUntrackedOrigin],
 ) thin abi("C") -> Int32
 comptime StreamGetNextFn = def(
-    Pointer[CArrowArrayStream, MutUntrackedOrigin],
-    Pointer[CArrowArray, MutUntrackedOrigin],
+    Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin],
+    Pointer[CArrowArray, MutUnsafeUntrackedOrigin],
 ) thin abi("C") -> Int32
 comptime StreamGetLastErrorFn = def(
-    Pointer[CArrowArrayStream, MutUntrackedOrigin]
+    Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> Int
 comptime StreamReleaseFn = def(
-    Pointer[CArrowArrayStream, MutUntrackedOrigin]
+    Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> None
 
 
@@ -1171,7 +1175,7 @@ struct ImportedStream(Movable):
         self.stream = stream
         self._owned = True
         self._done = False
-        var s = Pointer[CArrowArrayStream, MutUntrackedOrigin](
+        var s = Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin](
             unsafe_from_address=stream
         )
         if s[].release == 0:
@@ -1181,7 +1185,7 @@ struct ImportedStream(Movable):
                 " ArrowArrayStream"
             )
         self._schema = _alloc_zeroed(72)
-        var slot = Pointer[StreamGetSchemaFn, MutUntrackedOrigin](
+        var slot = Pointer[StreamGetSchemaFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=stream
         )
         var rc = slot[](s, _c_schema(self._schema))
@@ -1224,11 +1228,11 @@ struct ImportedStream(Movable):
         """The next batch, or nothing once the stream has ended."""
         if self._done or self._schema == 0:
             return None
-        var s = Pointer[CArrowArrayStream, MutUntrackedOrigin](
+        var s = Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.stream
         )
         var storage = _alloc_zeroed(80)
-        var slot = Pointer[StreamGetNextFn, MutUntrackedOrigin](
+        var slot = Pointer[StreamGetNextFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.stream + 8
         )
         var rc = slot[](s, _c_array(storage))
@@ -1268,11 +1272,11 @@ struct ImportedStream(Movable):
             _free(self._schema)
             self._schema = 0
         if self.stream != 0:
-            var s = Pointer[CArrowArrayStream, MutUntrackedOrigin](
+            var s = Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.stream
             )
             if s[].release != 0:
-                var slot = Pointer[StreamReleaseFn, MutUntrackedOrigin](
+                var slot = Pointer[StreamReleaseFn, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=self.stream + 24
                 )
                 slot[](s)
@@ -1282,12 +1286,12 @@ struct ImportedStream(Movable):
 
 
 def _stream_error(stream: Int) -> String:
-    var s = Pointer[CArrowArrayStream, MutUntrackedOrigin](
+    var s = Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin](
         unsafe_from_address=stream
     )
     if s[].get_last_error == 0:
         return String("(no message)")
-    var slot = Pointer[StreamGetLastErrorFn, MutUntrackedOrigin](
+    var slot = Pointer[StreamGetLastErrorFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=stream + 16
     )
     var msg = slot[](s)
@@ -1307,4 +1311,6 @@ def _alloc_zeroed(n: Int) -> Int:
 def _free(addr: Int):
     if addr == 0:
         return
-    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=addr).unsafe_free()
+    Pointer[UInt64, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=addr
+    ).unsafe_free()

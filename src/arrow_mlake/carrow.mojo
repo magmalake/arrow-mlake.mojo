@@ -103,39 +103,41 @@ struct CArrowArray(Copyable, Movable):
     var private_data: Int
 
 
-def release_array(p: Pointer[CArrowArray, MutUntrackedOrigin]) abi("C") -> None:
+def release_array(
+    p: Pointer[CArrowArray, MutUnsafeUntrackedOrigin]
+) abi("C") -> None:
     """Free the whole exported array tree. `private_data` is the block."""
     var block = p[].private_data
     p[].release = 0
     if block != 0:
-        var base = Pointer[UInt64, MutUntrackedOrigin](
+        var base = Pointer[UInt64, MutUnsafeUntrackedOrigin](
             unsafe_from_address=block
         )
         base.unsafe_free()
 
 
 def release_schema(
-    p: Pointer[CArrowSchema, MutUntrackedOrigin]
+    p: Pointer[CArrowSchema, MutUnsafeUntrackedOrigin]
 ) abi("C") -> None:
     """Free the whole exported schema tree."""
     var block = p[].private_data
     p[].release = 0
     if block != 0:
-        var base = Pointer[UInt64, MutUntrackedOrigin](
+        var base = Pointer[UInt64, MutUnsafeUntrackedOrigin](
             unsafe_from_address=block
         )
         base.unsafe_free()
 
 
 def release_child_array(
-    p: Pointer[CArrowArray, MutUntrackedOrigin]
+    p: Pointer[CArrowArray, MutUnsafeUntrackedOrigin]
 ) abi("C") -> None:
     """A child is owned by its root; releasing one only marks it released."""
     p[].release = 0
 
 
 def release_child_schema(
-    p: Pointer[CArrowSchema, MutUntrackedOrigin]
+    p: Pointer[CArrowSchema, MutUnsafeUntrackedOrigin]
 ) abi("C") -> None:
     p[].release = 0
 
@@ -465,12 +467,12 @@ struct ExportedArray(Movable):
         if not self._owned:
             return
         self._owned = False
-        var a = Pointer[CArrowArray, MutUntrackedOrigin](
+        var a = Pointer[CArrowArray, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.array
         )
         if a[].release != 0:
             release_array(a)
-        var s = Pointer[CArrowSchema, MutUntrackedOrigin](
+        var s = Pointer[CArrowSchema, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.schema
         )
         if s[].release != 0:
@@ -543,16 +545,16 @@ def _export_schema(
 
 
 comptime SchemaReleaseFn = def(
-    Pointer[CArrowSchema, MutUntrackedOrigin]
+    Pointer[CArrowSchema, MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> None
 comptime ArrayReleaseFn = def(
-    Pointer[CArrowArray, MutUntrackedOrigin]
+    Pointer[CArrowArray, MutUnsafeUntrackedOrigin]
 ) thin abi("C") -> None
 
 
 def _store_schema_release(struct_addr: Int, is_root: Bool):
     """Write the `release` function pointer into a C `ArrowSchema` (word 7)."""
-    var slot = Pointer[SchemaReleaseFn, MutUntrackedOrigin](
+    var slot = Pointer[SchemaReleaseFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=struct_addr + 56
     )
     slot[] = release_schema if is_root else release_child_schema
@@ -560,7 +562,7 @@ def _store_schema_release(struct_addr: Int, is_root: Bool):
 
 def _store_array_release(struct_addr: Int, is_root: Bool):
     """Write the `release` function pointer into a C `ArrowArray` (word 8)."""
-    var slot = Pointer[ArrayReleaseFn, MutUntrackedOrigin](
+    var slot = Pointer[ArrayReleaseFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=struct_addr + 64
     )
     slot[] = release_array if is_root else release_child_array

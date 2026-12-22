@@ -55,7 +55,7 @@ from arrow_mlake.carrow_import import (
 )
 
 comptime _OK: Int32 = 0
-comptime _StreamPtr = Pointer[CArrowArrayStream, MutUntrackedOrigin]
+comptime _StreamPtr = Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin]
 
 
 def _released_schema() -> CArrowSchema:
@@ -88,14 +88,15 @@ struct _StreamState(Copyable, Movable):
 
 def _state_of(
     stream: _StreamPtr,
-) -> Pointer[_StreamState, MutUntrackedOrigin]:
-    return Pointer[_StreamState, MutUntrackedOrigin](
+) -> Pointer[_StreamState, MutUnsafeUntrackedOrigin]:
+    return Pointer[_StreamState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=stream[].private_data
     )
 
 
 def _get_schema(
-    stream: _StreamPtr, out_schema: Pointer[CArrowSchema, MutUntrackedOrigin]
+    stream: _StreamPtr,
+    out_schema: Pointer[CArrowSchema, MutUnsafeUntrackedOrigin],
 ) abi("C") -> Int32:
     var st = _state_of(stream)
     if st[].schema == 0:
@@ -105,7 +106,7 @@ def _get_schema(
         return _OK
     # A move, not a copy: two owners of one release callback is a double free,
     # so ours is blanked as the consumer's is filled.
-    var mine = Pointer[CArrowSchema, MutUntrackedOrigin](
+    var mine = Pointer[CArrowSchema, MutUnsafeUntrackedOrigin](
         unsafe_from_address=st[].schema
     )
     out_schema[] = mine[].copy()
@@ -115,7 +116,8 @@ def _get_schema(
 
 
 def _get_next(
-    stream: _StreamPtr, out_array: Pointer[CArrowArray, MutUntrackedOrigin]
+    stream: _StreamPtr,
+    out_array: Pointer[CArrowArray, MutUnsafeUntrackedOrigin],
 ) abi("C") -> Int32:
     var st = _state_of(stream)
     if st[].pos >= st[].n:
@@ -123,10 +125,10 @@ def _get_next(
         # `release` is what the consumer checks for.
         out_array[] = _released_array()
         return _OK
-    var slot = Pointer[Int, MutUntrackedOrigin](
+    var slot = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=st[].arrays + st[].pos * 8
     )
-    var mine = Pointer[CArrowArray, MutUntrackedOrigin](
+    var mine = Pointer[CArrowArray, MutUnsafeUntrackedOrigin](
         unsafe_from_address=slot[]
     )
     out_array[] = mine[].copy()
@@ -151,12 +153,12 @@ def _release(stream: _StreamPtr) abi("C") -> None:
     release_c_schema(st[].schema)
     for i in range(st[].pos, st[].n):
         release_c_array(
-            Pointer[Int, MutUntrackedOrigin](
+            Pointer[Int, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=st[].arrays + i * 8
             )[]
         )
 
-    Pointer[Int, MutUntrackedOrigin](
+    Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=st[].arrays
     ).unsafe_free()
     st.unsafe_free()
@@ -206,16 +208,16 @@ def export_stream_of(var exported: List[ExportedArray]) raises -> Int:
     # that is what a C pointer is, but a function is not convertible to one,
     # and writing through a typed pointer keeps the signature checked.
     var base = Int(stream)
-    Pointer[StreamGetSchemaFn, MutUntrackedOrigin](
+    Pointer[StreamGetSchemaFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=base
     )[] = _get_schema
-    Pointer[StreamGetNextFn, MutUntrackedOrigin](
+    Pointer[StreamGetNextFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=base + 8
     )[] = _get_next
-    Pointer[StreamGetLastErrorFn, MutUntrackedOrigin](
+    Pointer[StreamGetLastErrorFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=base + 16
     )[] = _get_last_error
-    Pointer[StreamReleaseFn, MutUntrackedOrigin](
+    Pointer[StreamReleaseFn, MutUnsafeUntrackedOrigin](
         unsafe_from_address=base + 24
     )[] = _release
     return base

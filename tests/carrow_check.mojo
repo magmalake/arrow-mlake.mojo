@@ -267,22 +267,22 @@ comptime _W_MESSAGE = 4
 comptime _W_ARRAYS = 5
 
 
-def _words(addr: Int) -> Pointer[Int64, MutUntrackedOrigin]:
-    return Pointer[Int64, MutUntrackedOrigin](unsafe_from_address=addr)
+def _words(addr: Int) -> Pointer[Int64, MutUnsafeUntrackedOrigin]:
+    return Pointer[Int64, MutUnsafeUntrackedOrigin](unsafe_from_address=addr)
 
 
 def _move_struct(src: Int, dst: Int, size: Int, release_word: Int):
     """Copy `size` bytes and mark the source released — the interface's move."""
-    var s = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=src)
-    var d = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+    var s = Pointer[UInt8, MutUnsafeUntrackedOrigin](unsafe_from_address=src)
+    var d = Pointer[UInt8, MutUnsafeUntrackedOrigin](unsafe_from_address=dst)
     for i in range(size):
         d[unsafe_offset=i] = s[unsafe_offset=i]
     _words(src)[unsafe_offset=release_word] = 0
 
 
 def _src_get_schema(
-    s: Pointer[CArrowArrayStream, MutUntrackedOrigin],
-    dest: Pointer[CArrowSchema, MutUntrackedOrigin],
+    s: Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin],
+    dest: Pointer[CArrowSchema, MutUnsafeUntrackedOrigin],
 ) abi("C") -> Int32:
     var blk = s[].private_data
     var schema = Int(_words(blk)[unsafe_offset=_W_SCHEMA])
@@ -294,8 +294,8 @@ def _src_get_schema(
 
 
 def _src_get_next(
-    s: Pointer[CArrowArrayStream, MutUntrackedOrigin],
-    dest: Pointer[CArrowArray, MutUntrackedOrigin],
+    s: Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin],
+    dest: Pointer[CArrowArray, MutUnsafeUntrackedOrigin],
 ) abi("C") -> Int32:
     var blk = s[].private_data
     var w = _words(blk)
@@ -315,13 +315,13 @@ def _src_get_next(
 
 
 def _src_get_last_error(
-    s: Pointer[CArrowArrayStream, MutUntrackedOrigin]
+    s: Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin]
 ) abi("C") -> Int:
     return Int(_words(s[].private_data)[unsafe_offset=_W_MESSAGE])
 
 
 def _src_release(
-    s: Pointer[CArrowArrayStream, MutUntrackedOrigin]
+    s: Pointer[CArrowArrayStream, MutUnsafeUntrackedOrigin]
 ) abi("C") -> None:
     """Free whatever was never handed over, then the block itself."""
     var blk = s[].private_data
@@ -331,7 +331,7 @@ def _src_release(
         var n = Int(w[unsafe_offset=_W_COUNT])
         for i in range(Int(w[unsafe_offset=_W_CURSOR]), n):
             release_c_array(Int(w[unsafe_offset=_W_ARRAYS + i]))
-        Pointer[Int64, MutUntrackedOrigin](
+        Pointer[Int64, MutUnsafeUntrackedOrigin](
             unsafe_from_address=blk
         ).unsafe_free()
     s[].private_data = 0
@@ -362,7 +362,9 @@ struct StreamSource(Movable):
             blk[unsafe_offset=i] = 0
         self._block = Int(blk)
         var msg_at = self._block + 8 * (_W_ARRAYS + batches)
-        var mp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=msg_at)
+        var mp = Pointer[UInt8, MutUnsafeUntrackedOrigin](
+            unsafe_from_address=msg_at
+        )
         var mb = msg.as_bytes()
         for i in range(len(mb)):
             mp[unsafe_offset=i] = mb[i]
@@ -383,16 +385,16 @@ struct StreamSource(Movable):
                 release_c_schema(raw[1])
         var st = unsafe_alloc[Int64](5)
         self._stream = Int(st)
-        Pointer[StreamGetSchemaFn, MutUntrackedOrigin](
+        Pointer[StreamGetSchemaFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._stream
         )[] = _src_get_schema
-        Pointer[StreamGetNextFn, MutUntrackedOrigin](
+        Pointer[StreamGetNextFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._stream + 8
         )[] = _src_get_next
-        Pointer[StreamGetLastErrorFn, MutUntrackedOrigin](
+        Pointer[StreamGetLastErrorFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._stream + 16
         )[] = _src_get_last_error
-        Pointer[StreamReleaseFn, MutUntrackedOrigin](
+        Pointer[StreamReleaseFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._stream + 24
         )[] = _src_release
         st[unsafe_offset=4] = Int64(self._block)
@@ -412,7 +414,7 @@ struct StreamSource(Movable):
         the struct it was written into belongs to whoever allocated it.
         """
         if self._stream != 0:
-            Pointer[Int64, MutUntrackedOrigin](
+            Pointer[Int64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._stream
             ).unsafe_free()
             self._stream = 0
@@ -447,7 +449,9 @@ def child_array(array: Int, k: Int) -> Int:
 # ── a producer that counts its releases ────────────────────────────────────
 
 
-def _counting_release(p: Pointer[CArrowArray, MutUntrackedOrigin]) abi("C"):
+def _counting_release(
+    p: Pointer[CArrowArray, MutUnsafeUntrackedOrigin]
+) abi("C"):
     """Bump the counter, release the export underneath, mark released."""
     var rec = _words(p[].private_data)
     rec[unsafe_offset=1] += 1
@@ -487,7 +491,7 @@ struct CountedPair(Movable):
                 unsafe_offset=i
             ]
         _words(self.array)[unsafe_offset=9] = Int64(self._rec)
-        var slot = Pointer[ArrayReleaseFn, MutUntrackedOrigin](
+        var slot = Pointer[ArrayReleaseFn, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.array + 64
         )
         slot[] = _counting_release
