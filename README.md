@@ -238,6 +238,13 @@ pixi shelf add arrow-mlake-mojo     # pixi mode (git source dependency)
 
 Working with a coding agent? `npx skills add mojoshelf/mojoshelf --skill mojoshelf-consume --yes` teaches it to find and install tins itself — it installs the `shelf` CLI too.
 
+From 0.5.3 it is also a prebuilt conda package on [Mojo Forge](https://forge.mojolang.org), named `arrow-mlake`, for `osx-arm64` and `linux-64`. It is precompiled, so it needs exactly the Mojo version it was built with (1.3.0 for 0.5.3):
+
+```sh
+pixi workspace channel add https://conda.modular.com/max https://forge.mojolang.org
+pixi add "https://forge.mojolang.org::arrow-mlake"
+```
+
 Or as a plain source dependency: `-I ../arrow-mlake.mojo/src`, no FFI, no link
 flags, nothing else to check out.
 
