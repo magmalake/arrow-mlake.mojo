@@ -57,6 +57,11 @@ verify-ipc = { cmd = "bash tools/verify_ipc.sh", depends-on = ["ipc-roundtrip"] 
 [package]
 name = "arrow-mlake-mojo"
 version = "0.5.3"
+description = "The Apache Arrow memory layout, the C Data Interface and IPC streams, in pure Mojo — a stopgap until marrow builds on Mojo 1.x."
+homepage = "https://magmalake.dev"
+repository = "https://github.com/magmalake/arrow-mlake.mojo"
+license = "Apache-2.0"
+license-file = "LICENSE"
 
 [package.build]
 backend = { name = "pixi-build-mojo", version = "0.3.*" }
