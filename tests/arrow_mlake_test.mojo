@@ -112,6 +112,7 @@ from arrow_mlake import (
     store_u64,
     unit_name,
 )
+from std.os import getenv
 from std.memory import bitcast
 from std.testing import (
     TestSuite,
@@ -1061,7 +1062,10 @@ def test_export_shared_lands_where_the_manifest_says() raises:
     var root = arena.add(int64_array(String("n"), 4, 7, 0))
     var roots: List[Int] = [root]
     var names: List[String] = [String("n")]
-    var path = String("/tmp/arrow_mlake_shared_test.arrow")
+    # Not a fixed path in /tmp: another user's run may have left that file.
+    var path = String(
+        getenv("TMPDIR", "/tmp"), "/arrow_mlake_shared_test.arrow"
+    )
 
     var manifest = export_shared(arena, roots, names, path)
     # The shape a consumer parses. Not a JSON library's job to prove here —
