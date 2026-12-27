@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-26
+
+### Changed
+
+- Pins memory-region-mojo 0.2.7, which calls C through the [`libc`](https://github.com/magmalake/libc.mojo) package. Building from source paths needs `libc` on the include path.
+
 ## [0.5.3] - 2026-12-25
 
 ### Changed

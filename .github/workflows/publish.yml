@@ -90,7 +90,7 @@ jobs:
               head = f"\n[package.{table}-dependencies]\n"
               before, rest = s.split(head)
               body, sep, after = rest.partition("\n[")
-              body, n = re.subn(r'(?m)^memory-region-mojo = \{ git = .*\}$', 'memory-region = "==0.2.6"', body)
+              body, n = re.subn(r'(?m)^memory-region-mojo = \{ git = .*\}$', 'memory-region = "==0.2.7"', body)
               assert n == 1, table
               s = before + head + body + sep + after
           s, n = re.subn(r'(?m)^(channels = \[[^\]]*?),?\s*\]', r'\1, "https://forge.mojolang.org"]', s, count=1)
