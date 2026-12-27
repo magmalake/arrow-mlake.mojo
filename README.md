@@ -1,6 +1,6 @@
 # arrow-mlake.mojo
 
-[![mojoshelf](https://mojoshelf.org/badge/arrow-mlake-mojo.svg)](https://mojoshelf.org/tins/arrow-mlake-mojo) [![mojo nightly](https://mojoshelf.org/badge/arrow-mlake-mojo/nightly.svg)](https://mojoshelf.org/tins/arrow-mlake-mojo) [![Used by](https://mojourney.dev/badge/magmalake/arrow-mlake.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/arrow-mlake.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/arrow-mlake.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/arrow-mlake.mojo)
+[![Mojo Forge](https://img.shields.io/badge/Mojo_Forge-arrow--mlake-0ea5e9)](https://prefix.dev/channels/mojo-forge/packages/arrow-mlake) [![Used by](https://mojourney.dev/badge/magmalake/arrow-mlake.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/arrow-mlake.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/arrow-mlake.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/arrow-mlake.mojo)
 
 [![CI](https://github.com/magmalake/arrow-mlake.mojo/actions/workflows/ci.yml/badge.svg)](https://github.com/magmalake/arrow-mlake.mojo/actions/workflows/ci.yml)
 
@@ -230,23 +230,21 @@ validity bitmaps re-packed bit by bit when the start is unaligned, values,
 offsets, and recursively the children a list's offsets point into. `ArrayData`
 has no offset field, so that is the only faithful reading of a sliced array.
 
-## Install as a mojoshelf tin
+## Install
+
+`arrow-mlake` is on [Mojo Forge](https://forge.mojolang.org), prebuilt for macOS (Apple silicon) and Linux (x86-64). It needs exactly Mojo 1.3.0:
 
 ```sh
-pixi shelf add arrow-mlake-mojo     # pixi mode (git source dependency)
+pixi init app -c conda-forge -c https://conda.modular.com/max -c https://forge.mojolang.org && cd app
+pixi add "mojo-compiler==1.3.0" "https://forge.mojolang.org::arrow-mlake"
 ```
 
-Working with a coding agent? `npx skills add mojoshelf/mojoshelf --skill mojoshelf-consume --yes` teaches it to find and install tins itself — it installs the `shelf` CLI too.
+[mojoshelf](https://mojoshelf.org) has `arrow-mlake-mojo` 0.5.3, which `pixi shelf add arrow-mlake-mojo`
+builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
+the same files.
 
-From 0.5.3 it is also a prebuilt conda package on [Mojo Forge](https://forge.mojolang.org), named `arrow-mlake`, for `osx-arm64` and `linux-64`. It is precompiled, so it needs exactly the Mojo version it was built with (1.3.0 for 0.5.3):
-
-```sh
-pixi workspace channel add https://conda.modular.com/max https://forge.mojolang.org
-pixi add "https://forge.mojolang.org::arrow-mlake"
-```
-
-Or as a plain source dependency: `-I ../arrow-mlake.mojo/src`, no FFI, no link
-flags, nothing else to check out.
+Or from source, with its two dependencies checked out beside it:
+`-I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../libc.mojo/src`.
 
 ## Test
 
