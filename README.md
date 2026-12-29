@@ -239,10 +239,6 @@ pixi init app -c conda-forge -c https://conda.modular.com/max -c https://forge.m
 pixi add "mojo-compiler==1.3.0" "https://forge.mojolang.org::arrow-mlake"
 ```
 
-[mojoshelf](https://mojoshelf.org) has `arrow-mlake-mojo` 0.5.3, which `pixi shelf add arrow-mlake-mojo`
-builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
-the same files.
-
 Or from source, with its two dependencies checked out beside it:
 `-I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../libc.mojo/src`.
 
